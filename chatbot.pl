@@ -23,6 +23,13 @@
 
 :- dynamic pregunta_cache/4.
 
+% Seams de test: en produccion no tienen clausulas.  Los tests los usan para
+% interceptar el transporte HTTP del LLM y la exportacion a Kafka sin red.
+:- dynamic llm_transporte_hook/4.
+:- multifile llm_transporte_hook/4.
+:- dynamic exportar_tramite_hook/5.
+:- multifile exportar_tramite_hook/5.
+
 :- discontiguous procesar_fase/4.
 
 
@@ -33,6 +40,7 @@
 % si la calidad conversacional no alcanza, usar gpt-6.1-terra (reemplazo
 % oficial de gpt-5-mini, ~10x más caro).
 
+provider_data(mock, "mock", 'MOCK_API_KEY', 'http://127.0.0.1:9/mock').
 provider_data(ollamalocal, "gemma4:latest", 'OLLAMA_API_KEY', 'http://localhost:11434/v1/chat/completions').
 provider_data(gpt4all, "Meta-Llama-3-8B-Instruct.Q4_0.gguf", 'GPT4ALL_API_KEY', 'http://localhost:4891/v1/chat/completions').
 provider_data(openai, "gpt-6-luna", 'OPENAI_API_KEY', 'https://api.openai.com/v1/chat/completions').   % alternativa: "gpt-6.1-terra"
@@ -1189,8 +1197,18 @@ tramite_completado(UserID, Contexto, Respuesta) :-
       Respuesta = "Tramite en proceso\n"
     ),
     format(user_output, "antes de exportar ~w~n", [UserID]),
-    exportar_datos_tramite_kafka(UserID, T, TramiteID, Token, Contexto),
+    exportar_tramite(UserID, T, TramiteID, Token, Contexto),
     assert_tramite_en_espera(UserID, Tramite, TramiteID, Contexto).
+
+%!  exportar_tramite(+UserID, +Tramite, +TramiteID, +Token, +Contexto) is det.
+%
+%   Punto de salida hacia Kafka.  Los tests instalan exportar_tramite_hook/5
+%   para capturar el payload sin llamar al bridge.
+exportar_tramite(UserID, Tramite, TramiteID, Token, Contexto) :-
+    (   exportar_tramite_hook(UserID, Tramite, TramiteID, Token, Contexto)
+    ->  true
+    ;   exportar_datos_tramite_kafka(UserID, Tramite, TramiteID, Token, Contexto)
+    ).
 
 
 % (   Asincronico == true
@@ -1498,30 +1516,46 @@ call_llm_json(HistMsgs, Response) :-
 
 call_llm(HistMsgs, Extra, Response) :-
     current_provider(Provider),
-    provider_data(Provider, Model, EnvVarForKey, ApiUrl),
-    getenv(EnvVarForKey, Key),
+    provider_data(Provider, Model, _, _),
     build_json_dict(HistMsgs, Model, BaseDict),
     (   provider_json_mode(Provider)
     ->  put_dict(Extra, BaseDict, JSONDICT)
     ;   JSONDICT = BaseDict
     ),
-    llm_intento(ApiUrl, Key, JSONDICT, 1, Response).
+    llm_intento(Provider, JSONDICT, 1, Response).
 
+provider_json_mode(mock).
 provider_json_mode(openai).
 provider_json_mode(deepseek).
 provider_json_mode(gemini).
 provider_json_mode(groq).
 
-llm_intento(ApiUrl, Key, JSONDICT, Intento, Response) :-
-    catch(
-        (   http_post(ApiUrl,
+%!  llm_transporte(+Provider, +JSONDICT, -ReplyDict, -Status) is semidet.
+%
+%   Unico punto de salida HTTP hacia el LLM.  Si existe una clausula de
+%   llm_transporte_hook/4, se usa en su lugar; asi los tests pueden simular
+%   respuestas, timeouts y status HTTP sin red.
+llm_transporte(Provider, JSONDICT, ReplyDict, Status) :-
+    (   llm_transporte_hook(Provider, JSONDICT, ReplyDict, Status)
+    ->  true
+    ;   (   Provider == mock
+        ->  throw(error(mock_sin_respuesta, _))
+        ;   provider_data(Provider, _, EnvVarForKey, ApiUrl),
+            getenv(EnvVarForKey, Key),
+            http_post(ApiUrl,
                       json(JSONDICT),
                       ReplyDict,
                       [ authorization(bearer(Key)),
                         application/json,
                         timeout(15),
                         status_code(Status)
-                      ]),
+                      ])
+        )
+    ).
+
+llm_intento(Provider, JSONDICT, Intento, Response) :-
+    catch(
+        (   llm_transporte(Provider, JSONDICT, ReplyDict, Status),
             (   Status >= 200, Status < 300
             ->  (   llm_extraer_respuesta(ReplyDict, Response)
                 ->  true
@@ -1534,7 +1568,7 @@ llm_intento(ApiUrl, Key, JSONDICT, Intento, Response) :-
         (   format(user_output, "❌ LLM intento ~w falló: ~w~n", [Intento, Error]),
             (   Intento < 2,
                 llm_reintentable(Error)
-            ->  llm_intento(ApiUrl, Key, JSONDICT, 2, Response)
+            ->  llm_intento(Provider, JSONDICT, 2, Response)
             ;   fail
             )
         )
@@ -1542,6 +1576,9 @@ llm_intento(ApiUrl, Key, JSONDICT, Intento, Response) :-
 
 % Se reintenta una vez ante timeout, 429 o 5xx.  Un 4xx distinto de 429
 % no se reintenta porque la petición está mal formada.
+llm_reintentable(error(mock_sin_respuesta, _)) :-
+    !,
+    fail.
 llm_reintentable(error(llm_http_status(Status), _)) :-
     !,
     (   Status == 429
@@ -1793,14 +1830,26 @@ generar_repregunta_chatgpt(Contexto, Paso, Pregunta) :-
 
 pregunta_cache_version(2).
 
+%!  cache_file(-Archivo) is det.
+%
+%   Archivo de cache de preguntas.  CHITA_CACHE_FILE permite a los tests usar
+%   un archivo temporal; en produccion sigue siendo pregunta_cache.pl.
+cache_file(Archivo) :-
+    (   getenv('CHITA_CACHE_FILE', Valor),
+        Valor \== ''
+    ->  Archivo = Valor
+    ;   Archivo = 'pregunta_cache.pl'
+    ).
+
 guardar_preguntas_cache :-
-    Tmp = 'pregunta_cache.pl.tmp',
+    cache_file(Archivo),
+    atom_concat(Archivo, '.tmp', Tmp),
     (   catch(escribir_cache_temporal(Tmp), Error1,
               (   format(user_output, "❌ Error guardando caché de preguntas: ~w~n", [Error1]),
                   catch(delete_file(Tmp), _, true),
                   fail
               ))
-    ->  catch(rename_file(Tmp, 'pregunta_cache.pl'), Error2,
+    ->  catch(rename_file(Tmp, Archivo), Error2,
               (   format(user_output, "❌ Error renombrando caché de preguntas: ~w~n", [Error2]),
                   catch(delete_file(Tmp), _, true)
               ))
@@ -1823,9 +1872,10 @@ portray_clauses([C|List], S) :-
 
 
 cargar_preguntas_cache :-
-    (   exists_file('pregunta_cache.pl')
-    ->  catch(cargar_cache_archivo('pregunta_cache.pl'), Error,
-              format(user_output, "⚠️ No se pudo cargar pregunta_cache.pl: ~w~n", [Error]))
+    cache_file(Archivo),
+    (   exists_file(Archivo)
+    ->  catch(cargar_cache_archivo(Archivo), Error,
+              format(user_output, "⚠️ No se pudo cargar ~w: ~w~n", [Archivo, Error]))
     ;   true
     ).
 

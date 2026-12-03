@@ -1,0 +1,311 @@
+:- module(test_support, [
+			      setup_harness/0,
+			      teardown_harness/0,
+
+			      turno/2,
+			      turno/3,
+			      fase_actual/1,
+			      fase_actual/2,
+			      estado_actual/3,
+
+			      db_path/1,
+			      cache_path/1,
+
+			      cargar_fixtures/0,
+			      limpiar_fixtures/0,
+			      codigo_fixture/2,
+
+			      mock_llm_encolar/1,
+			      mock_llm_encolar_lista/1,
+			      mock_llm_limpiar/0,
+			      mock_llm_llamadas/1,
+
+			      exportaciones/1,
+			      exportaciones_limpiar/0
+			  ]).
+
+/** <module> Soporte para los tests de Chita.
+
+Objetivo: que un test de FSM pueda correr offline, en un proceso swipl
+separado, sin tocar chatbot.db, pregunta_cache.pl ni logs/.
+
+Aislamiento:
+  - CHITA_DB y CHITA_CACHE_FILE apuntan a un directorio temporal por test.
+  - El catalogo se reemplaza por los fixtures en memoria.
+  - El LLM se intercepta con llm_transporte_hook/4 y una cola de respuestas.
+  - La exportacion a Kafka se intercepta con exportar_tramite_hook/5.
+
+Por defecto el modo NLU es rules, para que los tests sean deterministas.  Un
+test que necesite el fallback hibrido puede hacer
+setenv('CHITA_NLU_MODE', 'hybrid') despues de setup_harness y encolar la
+respuesta del LLM con mock_llm_encolar/1.
+
+Uso tipico en un test PLUnit.  El setup/cleanup va por test, no en
+begin_tests/2: las opciones de begin_tests corren una sola vez para toda la
+unidad y dejarian estado compartido entre tests.
+
+    :- begin_tests(mi_unidad).
+
+    test(algo,
+         [ setup(test_support:setup_harness),
+           cleanup(test_support:teardown_harness)
+         ]) :-
+        test_support:turno("hola", R),
+        ...
+
+    :- end_tests(mi_unidad).
+*/
+
+:- use_module(library(filesex), [delete_directory_and_contents/1]).
+:- use_module(library(json), [atom_json_dict/3]).
+:- use_module(library(uuid), [uuid/1]).
+
+:- use_module('../persistencia.pl').
+:- use_module('../chatbot.pl').
+:- use_module('../tramite_json.pl').
+:- use_module('fixtures.pl').
+
+:- dynamic harness_dir/1.
+:- dynamic env_previo/2.
+:- dynamic mock_llm_respuesta/1.
+:- dynamic mock_llm_llamada/2.
+:- dynamic exportacion/5.
+
+:- multifile chatbot:llm_transporte_hook/4.
+:- multifile chatbot:exportar_tramite_hook/5.
+
+% El hook del LLM consume la cola FIFO.  Si no hay respuestas, falla de forma
+% ruidosa (el resolver de turno cae a su fallback determinista).
+chatbot:llm_transporte_hook(Provider, JSONDICT, Reply, Status) :-
+    mock_llm_siguiente(Provider, JSONDICT, Reply, Status).
+
+% El hook de exportacion captura el payload y evita llamar al bridge de Kafka.
+chatbot:exportar_tramite_hook(UserID, Tramite, TramiteID, Token, Contexto) :-
+    assertz(exportacion(UserID, Tramite, TramiteID, Token, Contexto)).
+
+
+% ——————————————————————————————————————
+% Ciclo de vida
+% ——————————————————————————————————————
+
+setup_harness :-
+    catch(teardown_harness, _, true),
+    guardar_env('CHITA_DB'),
+    guardar_env('CHITA_CACHE_FILE'),
+    guardar_env('CHITA_NLU_MODE'),
+    guardar_env('CHITA_PREGUNTAS_LLM'),
+    crear_dir_harness(Dir),
+    assertz(harness_dir(Dir)),
+    db_de(Dir, Db),
+    cache_de(Dir, Cache),
+    setenv('CHITA_DB', Db),
+    setenv('CHITA_CACHE_FILE', Cache),
+    setenv('CHITA_NLU_MODE', 'rules'),
+    setenv('CHITA_PREGUNTAS_LLM', '0'),
+    catch(chatbot:set_provider(mock), _, true),
+    persistencia:init_db(Db),
+    cargar_fixtures,
+    limpiar_cache,
+    mock_llm_limpiar,
+    exportaciones_limpiar.
+
+teardown_harness :-
+    catch(persistencia:detach_db, _, true),
+    limpiar_fixtures,
+    limpiar_cache,
+    mock_llm_limpiar,
+    exportaciones_limpiar,
+    (   retract(harness_dir(Dir))
+    ->  catch(delete_directory_and_contents(Dir), _, true)
+    ;   true
+    ),
+    restaurar_env.
+
+crear_dir_harness(Dir) :-
+    (   getenv('TMPDIR', Base),
+        Base \== ''
+    ->  true
+    ;   Base = '/tmp'
+    ),
+    uuid(U),
+    atomic_list_concat([Base, '/chita-test-', U], Dir),
+    make_directory(Dir).
+
+db_de(Dir, Db) :-
+    atomic_list_concat([Dir, '/chatbot.db'], Db).
+
+cache_de(Dir, Cache) :-
+    atomic_list_concat([Dir, '/pregunta_cache.pl'], Cache).
+
+db_path(Db) :-
+    getenv('CHITA_DB', Db).
+
+cache_path(Cache) :-
+    getenv('CHITA_CACHE_FILE', Cache).
+
+guardar_env(Nombre) :-
+    (   getenv(Nombre, Valor)
+    ->  assertz(env_previo(Nombre, definido(Valor)))
+    ;   assertz(env_previo(Nombre, sin_definir))
+    ).
+
+restaurar_env :-
+    forall(retract(env_previo(Nombre, Estado)),
+           (   Estado == sin_definir
+           ->  catch(unsetenv(Nombre), _, true)
+           ;   Estado = definido(Valor),
+               catch(setenv(Nombre, Valor), _, true)
+           )).
+
+
+% ——————————————————————————————————————
+% Catalogo de prueba
+% ——————————————————————————————————————
+
+cargar_fixtures :-
+    limpiar_fixtures,
+    forall(fixtures:fixture_tramite(Codigo, Nombre, Descripcion, Motor),
+           assertz(tramite_json:tramite_codigo_nombre_descripcion_motor(
+                       Codigo, Nombre, Descripcion, Motor))),
+    forall(fixtures:fixture_flujo(Codigo, Pasos),
+           assertz(tramite_json:flujo_tramite_codigo_pasos(Codigo, Pasos))).
+
+limpiar_fixtures :-
+    retractall(tramite_json:tramite_codigo_nombre_descripcion_motor(_, _, _, _)),
+    retractall(tramite_json:flujo_tramite_codigo_pasos(_, _)).
+
+codigo_fixture(Clave, Codigo) :-
+    fixtures:fixture_codigo(Clave, Codigo).
+
+limpiar_cache :-
+    retractall(chatbot:pregunta_cache(_, _, _, _)).
+
+
+% ——————————————————————————————————————
+% Driver de conversacion
+% ——————————————————————————————————————
+
+usuario_test("usuario_test").
+
+turno(Texto, Respuesta) :-
+    usuario_test(UserID),
+    turno(UserID, Texto, Respuesta).
+
+turno(UserID, Texto, Respuesta) :-
+    texto_normalizado(Texto, Normalizado),
+    chatbot:dialogo(UserID, Normalizado, Respuesta0),
+    texto_de(Respuesta0, Respuesta),
+    (   sub_string(Respuesta, _, _, _, "problema interno")
+    ->  throw(error(dialogo_error_interno, Respuesta))
+    ;   true
+    ).
+
+fase_actual(Fase) :-
+    usuario_test(UserID),
+    fase_actual(UserID, Fase).
+
+fase_actual(UserID, Fase) :-
+    (   persistencia:estado(UserID, Fase0, _, _)
+    ->  Fase = Fase0
+    ;   Fase = none
+    ).
+
+estado_actual(UserID, Fase, Contexto) :-
+    persistencia:estado(UserID, Fase, Contexto, _).
+
+texto_normalizado(Texto, Normalizado) :-
+    (   string(Texto)
+    ->  S = Texto
+    ;   atom_string(Texto, S)
+    ),
+    string_lower(S, Normalizado).
+
+texto_de(Texto, String) :-
+    (   string(Texto)
+    ->  String = Texto
+    ;   atom(Texto)
+    ->  atom_string(Texto, String)
+    ;   format(string(String), "~w", [Texto])
+    ).
+
+
+% ——————————————————————————————————————
+% LLM falso
+% ——————————————————————————————————————
+
+%!  mock_llm_encolar(+Respuesta) is det.
+%
+%   Respuesta puede ser:
+%     texto(String)          contenido plano del assistant
+%     json(Dict)             Dict serializado como contenido JSON
+%     choices(Dict)          respuesta cruda estilo OpenAI
+%     http(Status, Spec)     misma respuesta pero con Status HTTP
+%     timeout                simula timeout del transporte
+%     error(Term)            lanza Term
+mock_llm_encolar(Respuesta) :-
+    assertz(mock_llm_respuesta(Respuesta)).
+
+mock_llm_encolar_lista([]).
+mock_llm_encolar_lista([Respuesta|Resto]) :-
+    mock_llm_encolar(Respuesta),
+    mock_llm_encolar_lista(Resto).
+
+mock_llm_limpiar :-
+    retractall(mock_llm_respuesta(_)),
+    retractall(mock_llm_llamada(_, _)).
+
+mock_llm_llamadas(Llamadas) :-
+    findall(llamada(Provider, JSONDICT),
+            mock_llm_llamada(Provider, JSONDICT),
+            Llamadas).
+
+mock_llm_siguiente(Provider, JSONDICT, Reply, Status) :-
+    assertz(mock_llm_llamada(Provider, JSONDICT)),
+    (   retract(mock_llm_respuesta(Especificacion))
+    ->  respuesta_a_transporte(Especificacion, Reply, Status)
+    ;   throw(error(mock_sin_respuesta, contexto(Provider)))
+    ).
+
+respuesta_a_transporte(texto(Texto), Reply, 200) :-
+    !,
+    Reply = _{choices: [_{message: _{content: Texto}}]}.
+respuesta_a_transporte(json(Dict), Reply, 200) :-
+    !,
+    atom_json_dict(Atom, Dict, []),
+    atom_string(Atom, Texto),
+    Reply = _{choices: [_{message: _{content: Texto}}]}.
+respuesta_a_transporte(choices(Dict), Dict, 200) :-
+    !.
+respuesta_a_transporte(http(Status, Especificacion), Reply, Status) :-
+    !,
+    respuesta_a_transporte(Especificacion, Reply, _).
+respuesta_a_transporte(timeout, _, _) :-
+    !,
+    throw(error(timeout_error(mock_llm, 0), _)).
+respuesta_a_transporte(error(Error), _, _) :-
+    !,
+    throw(Error).
+respuesta_a_transporte(Dict, Dict, 200) :-
+    is_dict(Dict),
+    !.
+respuesta_a_transporte(Texto, Reply, 200) :-
+    (   string(Texto)
+    ;   atom(Texto)
+    ),
+    !,
+    Reply = _{choices: [_{message: _{content: Texto}}]}.
+respuesta_a_transporte(Otro, _, _) :-
+    throw(error(mock_respuesta_invalida(Otro), _)).
+
+
+% ——————————————————————————————————————
+% Exportacion a Kafka falsa
+% ——————————————————————————————————————
+
+exportaciones(Exportaciones) :-
+    findall(exportacion(UserID, Tramite, TramiteID, Token, Contexto),
+            exportacion(UserID, Tramite, TramiteID, Token, Contexto),
+            Exportaciones).
+
+exportaciones_limpiar :-
+    retractall(exportacion(_, _, _, _, _)).

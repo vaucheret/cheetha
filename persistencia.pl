@@ -1,5 +1,7 @@
 :- module(persistencia, [
 			    init_db/0,
+			    init_db/1,
+			    detach_db/0,
 
 			    % estado activo (una sola sesión activa por usuario) estado(user_id, fase, contexto, pasos)
 			    estado/4,
@@ -86,8 +88,34 @@
 % INIT
 % --------------------------------------------------
 
+%!  init_db is det.
+%
+%   Adjunta la base persistente por defecto.  La ruta se puede cambiar con
+%   CHITA_DB (pensado para tests); en produccion sigue siendo chatbot.db.
 init_db :-
-    db_attach('chatbot.db', []),
+    db_file(Archivo),
+    init_db(Archivo).
+
+%!  init_db(+Archivo) is det.
+%
+%   Variante explicita para tests: adjunta Archivo como base persistente del
+%   modulo persistencia.
+init_db(Archivo) :-
+    db_attach(Archivo, []),
     db_sync(gc).
+
+%!  detach_db is det.
+%
+%   Desadjunta la base persistente y borra los hechos persistentes cargados en
+%   memoria.  Es la contraparte de init_db/1 para el teardown de los tests.
+detach_db :-
+    catch(db_detach, _, true).
+
+db_file(Archivo) :-
+    (   getenv('CHITA_DB', Valor),
+        Valor \== ''
+    ->  Archivo = Valor
+    ;   Archivo = 'chatbot.db'
+    ).
 
 

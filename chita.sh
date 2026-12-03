@@ -7,6 +7,7 @@
 #   ./chita.sh restart  [proc...]   stop + start
 #   ./chita.sh status               tabla de estado
 #   ./chita.sh logs     [proc]      tail -f de los logs
+#   ./chita.sh test     [unidad]    corre la suite PLUnit (offline)
 #   ./chita.sh doctor               chequeos previos al arranque
 #
 # Procesos: prolog (8000)  a2a (8001)  kafka (8090)  flask (8070)  flask_a2a (8071)
@@ -430,6 +431,34 @@ cmd_logs() {
     tail -n 30 -f "${files[@]}"
 }
 
+cmd_test() {
+    local unidad="${1:-}"
+
+    if [[ ! -f test/run_tests.pl ]]; then
+        err "falta test/run_tests.pl"
+        return 1
+    fi
+
+    info "suite PLUnit${unidad:+ ($unidad)}"
+    # -t halt(1): si el archivo no llega a definir main/0 (error de sintaxis),
+    # swipl no debe salir con 0.
+    if [[ -n "$unidad" ]]; then
+        if swipl -q -f none -t "halt(1)" test/run_tests.pl "$unidad"; then
+            ok "tests OK ($unidad)"
+        else
+            err "tests fallaron ($unidad)"
+            return 1
+        fi
+    else
+        if swipl -q -f none -t "halt(1)" test/run_tests.pl; then
+            ok "tests OK"
+        else
+            err "tests fallaron"
+            return 1
+        fi
+    fi
+}
+
 cmd_doctor() {
     local rc=0 port proc f
 
@@ -441,6 +470,13 @@ cmd_doctor() {
             err "falta $bin"; rc=1
         fi
     done
+
+    echo; info "PLUnit"
+    if swipl -q -f none -g "use_module(library(plunit))" -t halt >/dev/null 2>&1; then
+        ok "library(plunit)"
+    else
+        err "falta library(plunit) (paquete swi-prolog)"; rc=1
+    fi
 
     echo; info "archivos fuente"
     for proc in "${PROCS[@]}"; do
@@ -509,6 +545,7 @@ Comandos:
   restart [proc...]   stop + start
   status              tabla de estado de los procesos
   logs    [proc]      tail -f de los logs
+  test    [unidad]    corre la suite PLUnit (offline, sin datos reales)
   doctor              chequeos previos (binarios, .env, módulos, puertos)
 
 Procesos: ${PROCS[*]}
@@ -523,6 +560,8 @@ Ejemplos:
   ./chita.sh restart prolog     # reinicia sólo el chatbot
   ./chita.sh logs flask         # sigue el log del proxy de WhatsApp
   ./chita.sh restart flask_a2a  # reinicia el proxy vía A2A
+  ./chita.sh test               # corre toda la suite PLUnit
+  ./chita.sh test harness       # corre solo la unidad harness
 
 Entorno: CHITA_PROVIDER=$CHITA_PROVIDER PROLOG_PORT=$PROLOG_PORT
          PROLOG_READY_TIMEOUT=$PROLOG_READY_TIMEOUT PY_READY_TIMEOUT=$PY_READY_TIMEOUT
@@ -555,6 +594,7 @@ main() {
         restart) validate_procs "$@"; cmd_restart "$@" ;;
         status)  cmd_status ;;
         logs)    [[ -n "${1:-}" ]] && validate_procs "$1"; cmd_logs "${1:-}" ;;
+        test)    cmd_test "${1:-}" ;;
         doctor)  cmd_doctor ;;
         -h|--help|help|'') usage ;;
         *) err "comando desconocido: '$cmd'"; echo; usage; exit 2 ;;
