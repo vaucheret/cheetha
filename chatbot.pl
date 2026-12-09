@@ -410,22 +410,7 @@ handle_chat_a2a(Request) :-
     %%%%%%% log %%%%%%%%
 
     format(string(RS), "~w", [Respuesta]),
-    (   es_mensaje_despedida(Respuesta)
-    ->  EstadoA2A = "canceled",
-        Artifact = null
-    ;   (   estado(UserID, FaseFinal, CtxFinal, _) -> true ; FaseFinal = buscar_tramite, CtxFinal = Ctx0   ),
-        estado_a2a(FaseFinal, CtxFinal, EstadoA2A0, Artifact0),
-        (   tramite_en_espera(UserID, _, _, CtxEspera),
-            get_dict(deep_link_verificacion, CtxEspera, DeepLink)
-        ->  EstadoA2A = "auth-required",
-            Artifact = _{name:"identificacion-qr",
-                         parts:[ _{kind:"text",
-                                   text:"Escaneá este QR con la app de identidad para verificarte"},
-                                 _{kind:"file", file:_{uri:DeepLink, mimeType:"text/uri-list"}} ]}
-        ;   EstadoA2A = EstadoA2A0,
-            Artifact = Artifact0
-        )
-    ),
+    estado_respuesta_a2a(UserID, Respuesta, Ctx0, EstadoA2A, Artifact),
     %%%%%%% log %%%%%%%%
     format(user_output, "[A2A] responde ~s estado=~w~n", [RS, EstadoA2A]),
     %%%%%%% log %%%%%%%%
@@ -433,6 +418,37 @@ handle_chat_a2a(Request) :-
     (   Artifact == null ->
             reply_json_dict(_{ respuesta:RS, estado:EstadoA2A }, [encoding(utf8)])
     ;   reply_json_dict(_{ respuesta:RS, estado:EstadoA2A, artifact:Artifact }, [encoding(utf8)])
+    ).
+
+%!  estado_respuesta_a2a(+UserID, +Respuesta, +Ctx0, -Estado, -Artifact) is det.
+%
+%   Traduce el resultado textual de un turno A2A al TaskState y al artifact
+%   que espera el bridge.  Se extrajo de handle_chat_a2a/1 para poder testear
+%   la despedida (canceled) y los estados asincronicos sin HTTP.
+estado_respuesta_a2a(UserID, Respuesta, Ctx0, Estado, Artifact) :-
+    (   es_mensaje_despedida(Respuesta)
+    ->  Estado = "canceled",
+        Artifact = null
+    ;   (   estado(UserID, FaseFinal, CtxFinal, _)
+        ->  true
+        ;   FaseFinal = buscar_tramite,
+            CtxFinal = Ctx0
+        ),
+        estado_a2a(FaseFinal, CtxFinal, Estado0, Artifact0),
+        (   tramite_en_espera(UserID, _, _, CtxEspera),
+            get_dict(deep_link_verificacion, CtxEspera, DeepLink)
+        ->  Estado = "auth-required",
+            Artifact = _{name:"identificacion-qr",
+                         parts:[ _{kind:"text",
+                                   text:"Escaneá este QR con la app de identidad para verificarte"},
+                                 _{kind:"file", file:_{uri:DeepLink, mimeType:"text/uri-list"}} ]}
+        ;   tramite_en_espera(UserID, _, _, CtxEsperaAuth),
+            get_dict(auth_required, CtxEsperaAuth, true)
+        ->  Estado = "auth-required",
+            Artifact = null
+        ;   Estado = Estado0,
+            Artifact = Artifact0
+        )
     ).
 
 % Mapeo fase Chita → TaskState A2A
@@ -468,13 +484,21 @@ chat_loop :-
 % ——————————————————————————————————————
 
 dialogo(UserID, Line, Respuesta) :-
-    estado(UserID, Fase, _, _), !,
+    estado(UserID, Fase, Contexto, Pasos), !,
     (   es_despedida(Line)
     ->  finalizar_conversacion(UserID, Respuesta)
-    ;   catch(procesar_fase(UserID, Fase, Line, Respuesta), Error,
-              (   format(user_output, "❌ Error en fase ~w para ~w: ~w~n", [Fase, UserID, Error]),
-                  Respuesta = "Lo siento, hubo un problema interno. ¿Podés repetir tu mensaje?"
-              ))
+    ;   catch(
+            (   procesar_fase(UserID, Fase, Line, Respuesta0)
+            ->  Respuesta = Respuesta0
+            ;   restaurar_estado_si_falta(UserID, Fase, Contexto, Pasos),
+                Respuesta = "Lo siento, hubo un problema interno. ¿Podés repetir tu mensaje?"
+            ),
+            Error,
+            (   format(user_output, "❌ Error en fase ~w para ~w: ~w~n", [Fase, UserID, Error]),
+                restaurar_estado_si_falta(UserID, Fase, Contexto, Pasos),
+                Respuesta = "Lo siento, hubo un problema interno. ¿Podés repetir tu mensaje?"
+            )
+        )
     ).
 
 % ——————————————————————————————————————
@@ -486,6 +510,15 @@ dialogo(UserID, Line, Respuesta) :-
     Contexto = _{historia: []},
     assert_estado(UserID, buscar_tramite, Contexto, []),
     dialogo(UserID, Line, Respuesta).
+
+% Si una fase falla antes de dejar un estado nuevo, restauramos el de entrada.
+% Asi un error de catalogo (o cualquier excepcion) no pierde el tramite en
+% curso: el usuario puede reintentar el mismo paso.
+restaurar_estado_si_falta(UserID, Fase, Contexto, Pasos) :-
+    (   estado(UserID, _, _, _)
+    ->  true
+    ;   assert_estado(UserID, Fase, Contexto, Pasos)
+    ).
 
 
 % Mensaje canonico de despedida.  Se usa para que el proxy A2A pueda
@@ -1882,13 +1915,13 @@ cargar_preguntas_cache :-
 cargar_cache_archivo(Archivo) :-
     setup_call_cleanup(
         open(Archivo, read, S, [encoding(utf8)]),
-        leer_cache(S),
+        leer_cache(S, Archivo),
         close(S)
     ).
 
-leer_cache(S) :-
+leer_cache(S, Archivo) :-
     catch(read(S, T), Error,
-          (   format(user_output, "⚠️ Entrada inválida en pregunta_cache.pl: ~w~n", [Error]),
+          (   format(user_output, "⚠️ Entrada inválida en ~w: ~w~n", [Archivo, Error]),
               T = end_of_file
           )),
     (   T == end_of_file
@@ -1899,6 +1932,6 @@ leer_cache(S) :-
         ->  assertz(pregunta_cache(V, Tram, Cod, PreguntaLimpia))
         ;   true
         ),
-        leer_cache(S)
+        leer_cache(S, Archivo)
     ).
 
