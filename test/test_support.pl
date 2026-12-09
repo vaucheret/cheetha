@@ -4,6 +4,8 @@
 
 			      turno/2,
 			      turno/3,
+			      turno_crudo/2,
+			      usuario_test/1,
 			      fase_actual/1,
 			      fase_actual/2,
 			      estado_actual/3,
@@ -199,6 +201,17 @@ turno(UserID, Texto, Respuesta) :-
     ->  throw(error(dialogo_error_interno, Respuesta))
     ;   true
     ).
+
+%!  turno_crudo(+Texto, -Respuesta) is det.
+%
+%   Igual que turno/2 pero no falla cuando el dialogo responde con el mensaje
+%   de error interno.  Se usa para probar que un error de catalogo conserva el
+%   estado en vez de cortar la conversacion.
+turno_crudo(Texto, Respuesta) :-
+    usuario_test(UserID),
+    texto_normalizado(Texto, Normalizado),
+    chatbot:dialogo(UserID, Normalizado, Respuesta0),
+    texto_de(Respuesta0, Respuesta).
 
 fase_actual(Fase) :-
     usuario_test(UserID),
