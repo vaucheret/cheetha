@@ -18,6 +18,7 @@ Alternativa: `flask_cloud_api_proxy_a2a.py` (8071), el mismo proxy pero actuando
 - **persistencia.pl** — hechos persistentes en SQLite (`estado`, `tramite_pendiente`, `tramite_en_espera`, `dato_tramite`, `usuario_identificado`)
 - **gramatica.pl** — parsers DCG para números (incl. spelling en español), fechas, booleanos
 - **nlu.pl** — capa de decisión determinista: modo `CHITA_NLU_MODE`, actos de diálogo, matching de trámites (typos/alias/abreviaturas) y shortlist para el fallback del LLM
+- **observabilidad.pl** — contadores en memoria, logs JSON `[METRICA]` por decisión/evento y snapshot para `GET /metricas`
 - **flask_cloud_api_proxy.py** — webhook de WhatsApp Cloud API, transcripción de audios entrantes (`gpt-transcribe`), envío de PDF, enlaces DIDComm de identidad
 - **flask_cloud_api_proxy_a2a.py** — igual que el anterior pero como cliente A2A del bridge (puerto 8071, proceso `flask_a2a`). **Es el proxy en uso**; el directo se mantiene como backup
 - **kafka_bridge.py** — puentea Kafka `tramitesAsincronicos` → Prolog `/notificacion_tramite`
@@ -113,6 +114,18 @@ A2A_BRIDGE_URL=http://localhost:8001
 CHITA_NLU_MODE=hybrid
 # Opcional: en hybrid, usar el LLM para redactar preguntas de datos (default 0 = deterministas)
 CHITA_PREGUNTAS_LLM=0
+# Opcional (robustez): máximo de mensajes de historial por usuario (default 20)
+CHITA_HIST_MAX=20
+# Opcional (LLM): timeout en segundos, reintentos, backoff en ms, fallas para abrir
+# el circuit breaker por proveedor, cooldown en segundos y max_tokens del request
+CHITA_LLM_TIMEOUT=15
+CHITA_LLM_RETRIES=1
+CHITA_LLM_BACKOFF_MS=500
+CHITA_LLM_FAILS=3
+CHITA_LLM_COOLDOWN=60
+CHITA_LLM_MAX_TOKENS=300
+# Opcional (observabilidad): habilita GET /metricas (default apagado)
+CHITA_METRICAS=1
 # Opcional (proxy vía A2A): puerto de flask_cloud_api_proxy_a2a.py y URL que registra
 # como callback de push en el bridge para los resultados asíncronos
 A2A_FLASK_PORT=8071
@@ -132,7 +145,7 @@ KAFKA_TOPICO_RESPUESTA=tramitesAsincronicos
 
 Dependencias Python (no hay requirements.txt): `flask`, `kafka-python`, `requests`, `python-dotenv`, `openai`, `phonenumbers`
 
-## Proveedores LLM (chatbot.pl:30-43, `provider_data/4`)
+## Proveedores LLM (chatbot.pl, `provider_data/4`)
 
 ```prolog
 set_provider(openai).      % gpt-6-luna (alternativa: gpt-6.1-terra)
@@ -171,8 +184,20 @@ set_provider(gpt4all).     % Meta-Llama-3-8B-Instruct.Q4_0.gguf (localhost:4891)
 - Pausa, cancelación y despedida conservan el progreso como `tramite_pendiente` (con `tramiteid` y pasos restantes); «continuar»/«retomar» lo reanuda. «No» en `confirmar_continuar_tramite` también conserva el pendiente.
 - Resultados de intención del LLM: `iniciar_nuevo`, `retomar_pendiente`, `preguntar`, `confirmar_si`, `confirmar_no`, `continuar`, `pausar_tramite`, `cancelar_tramite`
 - Las respuestas libres del LLM pasan por `sanitizar_respuesta_llm/2` (sin JSON, fences ni URLs, ≤400 caracteres); si no pasan, se usa la plantilla determinista.
+- Las clasificaciones del LLM pasan por `llm_json(+Historia,+Esquema,-Resultado)` (esquemas `busqueda`, `confirmacion`, `control`): valida claves/enums y devuelve `ok(Dict)|error(Motivo)` sin lanzar; un JSON inválido cae a la plantilla determinista.
+- Reintentos sólo ante timeout/429/5xx con backoff exponencial; circuit breaker por proveedor (`CHITA_LLM_FAILS` fallas dentro de `CHITA_LLM_COOLDOWN`). El control LLM mapea `pausar_tramite`/`cancelar_tramite`/`despedida` a los mismos átomos que las reglas.
+- Los turnos de un mismo usuario se serializan con un pool fijo de 64 mutexes (`con_usuario/2`); el historial se recorta a `CHITA_HIST_MAX` (default 20). Una exportación fallida conserva `tramite_en_espera` con `export_fallido:true`; payloads incompletos del motor degradan a texto/artifact nulo.
 
-## Endpoints principales (chatbot.pl:68-72)
+### Observabilidad (fase 2.3)
+
+- `observabilidad.pl` emite una línea JSON por decisión en `current_output`, por ejemplo:
+  `[METRICA] {"accion":"iniciar_nuevo","evento":"decision","fase":"buscar_tramite","fuente":"dcg","ts":"..."}`
+- Fuentes de decisión: `dcg|llm|fallback` (búsqueda, confirmación, control) y `cache|llm|plantilla` (preguntas). Las llamadas al LLM emiten `evento:"llamada_llm"` con `categoria` `ok|timeout|http_4xx|http_5xx|json_invalido|circuito_abierto`.
+- Contadores: `turnos`, `llm_llamadas`, `llm_fallos`, `llm_reintentos`, `llm_circuito_abierto`, `nlu_dcg`, `nlu_llm`, `nlu_fallback`, `cache_hit`, `cache_miss`, `preguntas_plantilla`, `errores_fase`.
+- `GET /metricas` devuelve el snapshot JSON sólo con `CHITA_METRICAS=1` (sin la variable responde 404). No se loguean UserID ni texto del usuario.
+- En vivo: `./chita.sh logs prolog | grep METRICA`.
+
+## Endpoints principales (chatbot.pl)
 
 | Path | Método | Propósito |
 |------|--------|-----------|
@@ -180,6 +205,7 @@ set_provider(gpt4all).     % Meta-Llama-3-8B-Instruct.Q4_0.gguf (localhost:4891)
 | `/chat_a2a` | POST | Diálogo vía A2A (input: `{message:{user_id,text}, task_id, context_id}`, output: `{respuesta, estado, artifact?}`) |
 | `/notificacion_tramite` | POST | Resultado asíncrono desde el puente Kafka |
 | `/identificacion_usuario` | POST | Callback de verificación de identidad DIDComm |
+| `/metricas` | GET | Snapshot de métricas (opt-in con `CHITA_METRICAS=1`; 404 si está apagado) |
 | `/.well-known/agent.json` | GET | Agent card (legacy, protocolo custom) |
 
 ## Bridge A2A (chita_a2a_server.py, puerto 8001)
@@ -238,7 +264,7 @@ SQLite vía `library(persistency)`, archivo: `chatbot.db`. Hechos: `estado/4`, `
 - `.env` está en `.gitignore`; nunca commitear secretos.
 - `estado_usuarios.pl` está gitignorado (archivo de estado en runtime).
 - Git remote: `https://github.com/vaucheret/cheetha.git`
-- Sin framework de testing automatizado. Scripts de test informales: `testurl.pl`, `test_url_asincronico.pl`.
+- Tests PLUnit offline en `test/` (`./chita.sh test [unidad]`): `nlu`, `fsm`, `gramatica`, `cache`, `harness`, `concurrencia`, `llm`, `observabilidad`. Usan DB/caché temporales y no tocan `chatbot.db`, `pregunta_cache.pl` ni `logs/`. Los scripts `testurl.pl`/`test_url_asincronico.pl` siguen siendo pruebas manuales contra servicios levantados.
 - Normalización de números de WhatsApp en `flask_cloud_api_proxy.py:105-116` — maneja prefijo argentino `549`.
 - Respuestas por voz (TTS) **desactivadas**: se quitó `text_to_speech_and_send` de ambos proxies. El modelo `gpt-4o-mini-tts` vence el 2027-01-06 y su reemplazo (`gpt-realtime-2.1-mini`, WebSocket) implica cambiar de API, no solo el nombre del modelo. Para reactivar la voz hay que implementar el flujo Realtime en un módulo aparte (opciones y costos relevados en la sesión de migración). La transcripción de audios entrantes sí sigue activa con `gpt-transcribe` (vence el 2027-02-26; su sucesor es `gpt-live-transcribe`, solo streaming).
 - **Adjuntos de trámites (`flask_cloud_api_proxy_a2a.py`).** Al completarse un trámite el motor manda URLs de certificados (`.../chita/PDFs/<hash>.pdf`, `.../chitaV2/Varios/QRs/<hash>.svg`). El proxy A2A los toma de `task.artifacts` —la misma fuente que `/web`— los descarga, los sube con la **Media Upload API** y los manda por `media_id`. No se construye ninguna URL pública: `request.host_url` en el push del bridge es `http://localhost:8071`, y Meta no puede descargar de ahí (el envío devolvía 202 pero el documento nunca llegaba). Dedup por `delivered_arts` en la sesión, ya que el bridge acumula artifacts en el mismo task. Los `.svg` se rasterizan a PNG porque WhatsApp sólo acepta `.jpeg/.png/.webp` como imagen y `.pdf/.doc(x)/.xls(x)/.ppt(x)/.txt` como documento.

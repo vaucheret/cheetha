@@ -17,6 +17,7 @@
 :- use_module(library(date), [parse_time/2]).
 :- use_module(library(url)).
 :- use_module(library(prolog_stack)).
+:- use_module(observabilidad).
 
 
 
@@ -126,7 +127,21 @@ iniciar_chat(Provider) :-
 :- http_handler(root(chat_a2a), handle_chat_a2a, [method(post)]).
 :- http_handler(root(notificacion_tramite), handle_notificacion, [method(post)]).
 :- http_handler(root(identificacion_usuario), handle_identificacion, [method(post)]).
+:- http_handler(root(metricas), handle_metricas, [method(get)]).
 :- http_handler('/.well-known/agent.json', handle_agent_card, []).
+
+%!  handle_metricas(+Request) is det.
+%
+%   Opt-in: sin CHITA_METRICAS=1 responde 404 para no exponer el snapshot
+%   por ngrok.  El handler se registra siempre para que habilitarlo sea solo
+%   cuestion de reiniciar con la variable seteada.
+handle_metricas(_Request) :-
+    (   observabilidad:habilitadas
+    ->  observabilidad:metricas(Snapshot),
+        reply_json_dict(Snapshot, [encoding(utf8)])
+    ;   reply_json_dict(_{status:"error", message:"Métricas deshabilitadas"},
+                        [status(404), encoding(utf8)])
+    ).
 
 handle_agent_card(_Request) :-
     reply_json_dict(_{
@@ -269,8 +284,32 @@ reply_internal_error(Mensaje) :-
 %   Los errores internos se reportan sin UserID (PII).  El stack lo agrega
 %   catch_with_backtrace/3 en dialogo_sin_lock/3.
 reportar_error(Contexto, Error) :-
+    observabilidad:inc_contador(errores_fase),
+    observabilidad:log_error(Contexto, Error),
     format(user_output, "❌ Error en ~w~n", [Contexto]),
     catch(print_message(error, Error), _, true).
+
+%!  registrar_decision(+Fase, +Fuente, +Accion) is det.
+%!  registrar_decision(+Fase, +Fuente, +Accion, +Extra) is det.
+%
+%   Cuenta la fuente (dcg|llm|fallback) y emite una linea METRICA.  No
+%   incluye datos del usuario.
+registrar_decision(Fase, Fuente, Accion) :-
+    registrar_decision(Fase, Fuente, Accion, _{}).
+
+registrar_decision(Fase, Fuente, Accion, Extra) :-
+    (   contador_decision(Fase, Fuente, Contador)
+    ->  observabilidad:inc_contador(Contador)
+    ;   true
+    ),
+    observabilidad:log_decision(Fase, Fuente, Accion, Extra).
+
+% Las preguntas tienen contadores propios; el resto alimenta los del NLU.
+contador_decision(pregunta, cache, cache_hit).
+contador_decision(pregunta, plantilla, preguntas_plantilla).
+contador_decision(Fase, dcg, nlu_dcg) :- Fase \== pregunta.
+contador_decision(Fase, llm, nlu_llm) :- Fase \== pregunta.
+contador_decision(Fase, fallback, nlu_fallback) :- Fase \== pregunta.
 
 
 % ——————————————————————————————————————
@@ -737,6 +776,7 @@ chat_loop :-
 % ——————————————————————————————————————
 
 dialogo(UserID, Line, Respuesta) :-
+    observabilidad:inc_contador(turnos),
     con_usuario(UserID, dialogo_sin_lock(UserID, Line, Respuesta)).
 
 %!  dialogo_sin_lock(+UserID, +Line, -Respuesta) is det.
@@ -748,7 +788,8 @@ dialogo_sin_lock(UserID, Line, Respuesta) :-
     estado(UserID, Fase, Contexto, Pasos), !,
     ignore(dialogo_test_hook(UserID)),
     (   es_despedida(Line)
-    ->  finalizar_conversacion(UserID, Respuesta)
+    ->  registrar_decision(despedida, dcg, despedida),
+        finalizar_conversacion(UserID, Respuesta)
     ;   catch_with_backtrace(
             (   procesar_fase(UserID, Fase, Line, Respuesta0)
             ->  Respuesta = Respuesta0
@@ -887,7 +928,8 @@ buscar_tramite_determinista(UserID, Line, Hist1, Contexto, Modo, Respuesta) :-
     (   get_dict(candidatos, Contexto, Candidatos),
         is_list(Candidatos),
         Candidatos \== []
-    ->  (   acto_dialogo(Line, afirmacion),
+    ->  registrar_decision(buscar_tramite, dcg, candidatos_previos),
+        (   acto_dialogo(Line, afirmacion),
             Candidatos = [Unico]
         ->  ejecutar_seleccion_candidato(UserID, Unico, Hist1, Respuesta)
         ;   acto_dialogo(Line, afirmacion)
@@ -905,6 +947,10 @@ buscar_tramite_determinista(UserID, Line, Hist1, Contexto, Modo, Respuesta) :-
 
 buscar_tramite_por_acto(UserID, Line, Hist1, Modo, Respuesta) :-
     acto_dialogo(Line, Acto),
+    (   Acto \== ninguno
+    ->  registrar_decision(buscar_tramite, dcg, Acto)
+    ;   true
+    ),
     (   Acto == despedida
     ->  finalizar_conversacion(UserID, Respuesta)
     ;   Acto == saludo
@@ -938,12 +984,15 @@ buscar_tramite_por_nombre(UserID, Line, Hist1, Modo, Respuesta) :-
     ->  true
     ;   candidatos_tramite(Line, Resultado),
         (   Resultado = unico(Candidato)
-        ->  confirmar_tramite_candidato(UserID, Candidato, Hist1, Respuesta)
+        ->  registrar_decision(buscar_tramite, dcg, iniciar_nuevo),
+            confirmar_tramite_candidato(UserID, Candidato, Hist1, Respuesta)
         ;   Resultado = varios(Candidatos)
-        ->  preguntar_por_candidatos(UserID, Candidatos, Hist1, Respuesta)
+        ->  registrar_decision(buscar_tramite, dcg, preguntar),
+            preguntar_por_candidatos(UserID, Candidatos, Hist1, Respuesta)
         ;   Modo == hybrid
         ->  buscar_tramite_con_shortlist(UserID, Line, Hist1, Respuesta)
-        ;   responder_busqueda(UserID, Hist1, [],
+        ;   registrar_decision(buscar_tramite, fallback, sin_match),
+            responder_busqueda(UserID, Hist1, [],
                 "No encontré ese trámite. ¿Me lo describís de otra forma o me decís el nombre completo?", Respuesta)
         )
     ).
@@ -956,6 +1005,7 @@ intentar_retomar_por_nombre(UserID, Line, Hist1, Respuesta) :-
     Resultado = unico(Candidato),
     Candidato.puntaje >= 85,
     !,
+    registrar_decision(buscar_tramite, dcg, retomar_pendiente),
     retomar_pendiente_candidato(UserID, Candidato, Hist1, Respuesta).
 
 % Fallback hibrido: LLM con pocos candidatos y el historial reciente.
@@ -1238,27 +1288,52 @@ ejecutar_paso_tramite(UserID, Contexto, Paso, Restantes, Line, Hist1, Respuesta)
 resolver_control_paso(Line, Hist1, Decision) :-
     acto_dialogo(Line, Acto),
     (   Acto == despedida
-    ->  Decision = despedida
+    ->  Decision = despedida,
+        registrar_decision(ejecutar_tramite, dcg, despedida)
     ;   Acto == pausa
-    ->  Decision = pausa
+    ->  Decision = pausa,
+        registrar_decision(ejecutar_tramite, dcg, pausa)
     ;   Acto == cancelacion
-    ->  Decision = cancelacion
+    ->  Decision = cancelacion,
+        registrar_decision(ejecutar_tramite, dcg, cancelacion)
     ;   Acto == reanudacion
-    ->  Decision = continuar
+    ->  Decision = continuar,
+        registrar_decision(ejecutar_tramite, dcg, continuar)
     ;   Acto \== ninguno
-    ->  Decision = ambiguo
+    ->  Decision = ambiguo,
+        registrar_decision(ejecutar_tramite, dcg, ambiguo)
     ;   modo_nlu(rules)
-    ->  Decision = ambiguo
-    ;   catch(resolver_intencion_cont(Hist1, D), Error,
-              (   format(user_output, "❌ Error resolviendo control para ~w: ~w~n", [Error]),
-                  D = _{intent:"ambiguo"}
+    ->  Decision = ambiguo,
+        registrar_decision(ejecutar_tramite, fallback, ambiguo)
+    ;   catch(con_tiempo(resolver_intencion_cont(Hist1, R), Ms),
+              Error,
+              (   R = error(Error),
+                  Ms = 0
               )),
-        decision_intent(D, Intent),
-        (   memberchk(Intent, ["despedida","pausar_tramite","cancelar_tramite"])
-        ->  Decision = Intent
-        ;   Decision = ambiguo
+        (   R = ok(D0)
+        ->  decision_intent(D0, Intent),
+            (   memberchk(Intent, ["despedida","pausar_tramite","cancelar_tramite"])
+            ->  decision_control(Intent, Decision),
+                registrar_decision(ejecutar_tramite, llm, Intent,
+                                   _{latencia_ms:Ms})
+            ;   Decision = ambiguo,
+                registrar_decision(ejecutar_tramite, llm, ambiguo,
+                                   _{latencia_ms:Ms})
+            )
+        ;   R = error(Motivo),
+            reportar_llm_fallido(control, Motivo),
+            Decision = ambiguo,
+            registrar_decision(ejecutar_tramite, fallback, ambiguo,
+                               _{latencia_ms:Ms})
         )
     ).
+
+% El control interno usa los mismos atomos que los actos deterministas.
+decision_control("despedida", despedida) :-
+    !.
+decision_control("pausar_tramite", pausa) :-
+    !.
+decision_control("cancelar_tramite", cancelacion).
 
 aplicar_control_paso(pausa, UserID, Contexto, Paso, Restantes, Respuesta) :-
     !,
@@ -1596,10 +1671,13 @@ resolver_intencion_llm(Historia, Pendientes, Tramites, Decision) :-
            [Pendientes, Tramites]),
     historial_para_llm(Historia, 8, Reciente),
     H2 = [system-Prompt|Reciente],
-    llm_json(H2, busqueda, Resultado),
+    con_tiempo(llm_json(H2, busqueda, Resultado), Ms),
     (   Resultado = ok(D0)
-    ->  normalizar_decision_busqueda(D0, Decision)
+    ->  decision_accion(D0, Accion),
+        registrar_decision(buscar_tramite, llm, Accion, _{latencia_ms:Ms}),
+        normalizar_decision_busqueda(D0, Decision)
     ;   Resultado = error(Motivo),
+        registrar_decision(buscar_tramite, fallback, sin_llm, _{latencia_ms:Ms}),
         (   llm_error_de_formato(Motivo)
         ->  Decision = _{accion:"preguntar", tramite_id:null, tramite_nuevo:null,
                          respuesta:"No pude interpretar tu pedido. ¿Me contás qué trámite querés realizar?"}
@@ -1768,58 +1846,65 @@ decision_intent(D, Intent) :-
 resolver_confirmacion(Line, Historia, D) :-
     acto_dialogo(Line, Acto),
     (   Acto == afirmacion
-    ->  D = _{intent:"confirmar_si"}
+    ->  D = _{intent:"confirmar_si"},
+        registrar_decision(confirmar_tramite, dcg, confirmar_si)
     ;   Acto == negacion
-    ->  D = _{intent:"confirmar_no"}
+    ->  D = _{intent:"confirmar_no"},
+        registrar_decision(confirmar_tramite, dcg, confirmar_no)
     ;   Acto == despedida
-    ->  D = _{intent:"despedida"}
+    ->  D = _{intent:"despedida"},
+        registrar_decision(confirmar_tramite, dcg, despedida)
     ;   Acto == pausa
-    ->  D = _{intent:"pausar_tramite"}
+    ->  D = _{intent:"pausar_tramite"},
+        registrar_decision(confirmar_tramite, dcg, pausar_tramite)
     ;   Acto == cancelacion
-    ->  D = _{intent:"cancelar_tramite"}
+    ->  D = _{intent:"cancelar_tramite"},
+        registrar_decision(confirmar_tramite, dcg, cancelar_tramite)
     ;   Acto == ambiguo
-    ->  D = _{intent:"ambiguo"}
+    ->  D = _{intent:"ambiguo"},
+        registrar_decision(confirmar_tramite, dcg, ambiguo)
     ;   modo_nlu(rules)
-    ->  D = _{intent:"ambiguo"}
-    ;   catch(resolver_intencion_pos_neg(Historia, D0), Error,
-              (   format(user_output, "❌ Error resolviendo confirmación: ~w~n", [Error]),
-                  D0 = _{intent:"ambiguo"}
+    ->  D = _{intent:"ambiguo"},
+        registrar_decision(confirmar_tramite, fallback, ambiguo)
+    ;   catch(con_tiempo(resolver_intencion_pos_neg(Historia, R), Ms),
+              Error,
+              (   R = error(Error),
+                  Ms = 0
               )),
-        decision_intent(D0, Intent),
-        (   memberchk(Intent, ["confirmar_si","confirmar_no","despedida",
-                               "pausar_tramite","cancelar_tramite"])
-        ->  D = _{intent:Intent}
-        ;   D = _{intent:"ambiguo"}
+        (   R = ok(D0)
+        ->  decision_intent(D0, Intent),
+            (   memberchk(Intent, ["confirmar_si","confirmar_no","despedida",
+                                   "pausar_tramite","cancelar_tramite"])
+            ->  D = _{intent:Intent},
+                registrar_decision(confirmar_tramite, llm, Intent,
+                                   _{latencia_ms:Ms})
+            ;   D = _{intent:"ambiguo"},
+                registrar_decision(confirmar_tramite, llm, ambiguo,
+                                   _{latencia_ms:Ms})
+            )
+        ;   R = error(Motivo),
+            reportar_llm_fallido(confirmacion, Motivo),
+            D = _{intent:"ambiguo"},
+            registrar_decision(confirmar_tramite, fallback, ambiguo,
+                               _{latencia_ms:Ms})
         )
     ).
 
 
-resolver_intencion_pos_neg(Historia, Decision) :-
+resolver_intencion_pos_neg(Historia, Resultado) :-
     format(string(Prompt),
            "El usuario respondió a una confirmación dentro de un trámite.\n\nDebes determinar si la intención es:\n- confirmar_si  (afirmación clara)\n   → ej: \"sí\", \"si\", \"dale\", \"ok\", \"confirmo\", \"adelante\", \"correcto\", \"claro que sí\"\n- confirmar_no  (rechazo claro)\n   → ej: \"no\", \"para nada\", \"no gracias\", \"mejor no\", \"otro\", \"equivocado\"\n- pausar_tramite (quiere dejarlo para después)\n   → ej: \"después\", \"más tarde\", \"lo dejamos para otro momento\"\n- cancelar_tramite (no quiere seguir con el trámite)\n   → ej: \"cancelar\", \"no quiero seguir\", \"me arrepentí\"\n- despedida     (el usuario se está despidiendo)\n   → ej: \"chau\", \"hasta luego\", \"nos vemos\", \"me voy\", \"gracias por todo\"\n- ambiguo       (no queda claro, responde con otra pregunta o duda)\n   → ej: \"no sé\", \"tal vez\", \"depende\", \"cuéntame más\", \"y qué implica\", o una pregunta\n\nRespondé SOLO en JSON, sin texto adicional:\n\n{\n  \"intent\": \"confirmar_si\" | \"confirmar_no\" | \"pausar_tramite\" | \"cancelar_tramite\" | \"despedida\" | \"ambiguo\"\n}", []),
     historial_para_llm(Historia, 8, Reciente),
     H2 = [system-Prompt|Reciente],
-    llm_json(H2, confirmacion, Resultado),
-    (   Resultado = ok(Decision)
-    ->  true
-    ;   Resultado = error(Motivo),
-        reportar_llm_fallido(confirmacion, Motivo),
-        Decision = _{intent:"ambiguo"}
-    ).
+    llm_json(H2, confirmacion, Resultado).
 
 
-resolver_intencion_cont(Historia, Decision) :-
+resolver_intencion_cont(Historia, Resultado) :-
     format(string(Prompt),
            "El usuario está respondiendo durante la ejecución de un trámite.\n\nDeterminá la intención principal del usuario. Opciones válidas:\n\n- continuar          → está respondiendo el dato pedido o dando información solicitada\n   ej: \"mi cuit es 20-12345678-9\", \"sí, tengo turno\", \"es para la calle San Martín 123\"\n- pausar_tramite     → quiere hacerlo después, más tarde, pausar, retomar luego\n   ej: \"después\", \"más tarde\", \"lo dejo para luego\", \"pausa\", \"seguimos después\"\n- cancelar_tramite   → no quiere seguir con el trámite, quiere cancelar\n   ej: \"cancelar\", \"darse de baja\", \"no quiero seguir\", \"me arrepentí\", \"dejá así no más\"\n- despedida          → el usuario se está despidiendo\n   ej: \"chau\", \"hasta luego\", \"nos vemos\", \"me voy\", \"gracias por todo\"\n- ambiguo            → no es clara la intención (pregunta, duda, saludo, etc.)\n\nRespondé SOLO en JSON:\n\n{\n  \"intent\": \"continuar\" | \"pausar_tramite\" | \"cancelar_tramite\" | \"despedida\" | \"ambiguo\"\n}", []),
     historial_para_llm(Historia, 8, Reciente),
     H2 = [system-Prompt|Reciente],
-    llm_json(H2, control, Resultado),
-    (   Resultado = ok(Decision)
-    ->  true
-    ;   Resultado = error(Motivo),
-        reportar_llm_fallido(control, Motivo),
-        Decision = _{intent:"ambiguo"}
-    ).
+    llm_json(H2, control, Resultado).
 
 
 % ——————————————————————————————————————
@@ -1873,12 +1958,25 @@ llm_json_1(Historia, Esquema, Resultado) :-
     ->  llm_request(Historia, _{response_format: _{type:"json_object"}}, JSONDICT),
         llm_llamar(Provider, JSONDICT, Llamada),
         (   Llamada = ok(Texto)
-        ->  validar_respuesta_llm(Esquema, Texto, Resultado)
+        ->  validar_respuesta_llm(Esquema, Texto, Resultado0),
+            anotar_validacion_llm(Provider, Resultado0),
+            Resultado = Resultado0
         ;   Llamada = error(Motivo),
             Resultado = error(Motivo)
         )
     ;   Resultado = error(sin_provider)
     ).
+
+% Una respuesta 2xx con JSON invalido no pasa por llm_llamar como fallo:
+% se cuenta aca para que llm_fallos refleje el resultado final.
+anotar_validacion_llm(Provider, error(Motivo)) :-
+    llm_error_de_formato(Motivo),
+    !,
+    observabilidad:inc_contador(llm_fallos),
+    observabilidad:log_evento(llamada_llm,
+                              _{provider:Provider,
+                                categoria:json_invalido}).
+anotar_validacion_llm(_, _).
 
 llm_request(HistMsgs, Extra, JSONDICT) :-
     current_provider(Provider),
@@ -1932,30 +2030,79 @@ llm_transporte(Provider, JSONDICT, ReplyDict, Status) :-
 %   llamadas devuelven error(circuito_abierto(Provider)) sin tocar la red.
 llm_llamar(Provider, JSONDICT, Resultado) :-
     (   llm_circuito_abierto(Provider)
-    ->  Resultado = error(circuito_abierto(Provider))
+    ->  observabilidad:inc_contador(llm_circuito_abierto),
+        observabilidad:log_evento(llamada_llm,
+                                  _{provider:Provider,
+                                    categoria:circuito_abierto}),
+        Resultado = error(circuito_abierto(Provider))
     ;   llm_reintentos(Max),
         llm_intento(Provider, JSONDICT, 1, Max, Resultado0),
         (   Resultado0 = ok(_)
         ->  llm_registrar_exito(Provider),
             Resultado = Resultado0
-        ;   llm_registrar_falla(Provider),
+        ;   observabilidad:inc_contador(llm_fallos),
+            llm_registrar_falla(Provider),
             Resultado = Resultado0
         )
     ).
 
 llm_intento(Provider, JSONDICT, Intento, Max, Resultado) :-
-    catch(llm_llamada(Provider, JSONDICT, Resultado0), Error,
-          Resultado0 = error(transporte(Error))),
+    (   catch(con_tiempo(
+                  llm_llamada(Provider, JSONDICT, Resultado0), Ms0),
+              Error,
+              (   Resultado0 = error(transporte(Error)),
+                  Ms0 = 0
+              ))
+    ->  Ms = Ms0
+    ;   Resultado0 = error(respuesta_invalida),
+        Ms = 0
+    ),
+    observabilidad:inc_contador(llm_llamadas),
+    categoria_llamada(Resultado0, Categoria),
+    observabilidad:log_evento(llamada_llm,
+                              _{provider:Provider,
+                                categoria:Categoria,
+                                latencia_ms:Ms}),
     (   Resultado0 = error(Motivo),
         Intento =< Max,
         llm_reintentable_motivo(Motivo)
-    ->  format(user_output, "⚠ LLM ~w intento ~w falló (~w); reintentando~n",
+    ->  observabilidad:inc_contador(llm_reintentos),
+        format(user_output, "⚠ LLM ~w intento ~w falló (~w); reintentando~n",
                [Provider, Intento, Motivo]),
         llm_espera_reintento(Intento),
         Intento1 is Intento + 1,
         llm_intento(Provider, JSONDICT, Intento1, Max, Resultado)
     ;   Resultado = Resultado0
     ).
+
+%!  categoria_llamada(+Resultado, -Categoria) is det.
+%
+%   Normaliza el resultado de un intento para las metricas:
+%   ok | timeout | http_4xx | http_5xx | json_invalido | circuito_abierto | error.
+categoria_llamada(ok(_), ok) :-
+    !.
+categoria_llamada(error(transporte(Error)), timeout) :-
+    es_timeout(Error),
+    !.
+categoria_llamada(error(llm_http_status(Status)), Categoria) :-
+    !,
+    (   Status >= 500
+    ->  Categoria = http_5xx
+    ;   Categoria = http_4xx
+    ).
+categoria_llamada(error(respuesta_invalida), json_invalido) :-
+    !.
+categoria_llamada(error(respuesta_no_json), json_invalido) :-
+    !.
+categoria_llamada(error(esquema_invalido(_)), json_invalido) :-
+    !.
+categoria_llamada(error(circuito_abierto(_)), circuito_abierto) :-
+    !.
+categoria_llamada(_, error).
+
+es_timeout(error(timeout_error(_, _), _)) :-
+    !.
+es_timeout(timeout_error(_, _)).
 
 llm_llamada(Provider, JSONDICT, Resultado) :-
     llm_transporte(Provider, JSONDICT, ReplyDict, Status),
@@ -2118,7 +2265,9 @@ to_message_obj(Role-Text, _{role:SRole, content:Text}) :-
 generar_pregunta_chatgpt(Contexto, Paso, Pregunta) :-
     (   preguntas_llm_habilitadas
     ->  generar_pregunta_con_cache(Contexto, Paso, Pregunta)
-    ;   pregunta_deterministica(Paso, Pregunta)
+    ;   pregunta_deterministica(Paso, Pregunta),
+        Paso = paso(Codigo, _, _, _, _),
+        registrar_decision(pregunta, plantilla, Codigo)
     ).
 
 generar_pregunta_con_cache(Contexto, Paso, Pregunta) :-
@@ -2128,17 +2277,24 @@ generar_pregunta_con_cache(Contexto, Paso, Pregunta) :-
     pregunta_cache_version(Version),
     (   pregunta_cache(Version, Tramite, Codigo, Cacheada),
         sanitizar_pregunta(Cacheada, Pregunta)
-    ->  true
-    ;   retractall(pregunta_cache(Version, Tramite, Codigo, _)),
-        (   catch(generar_pregunta_llm(Nombre, NombreCampo, Caption, Tipo, Opciones, Generada),
+    ->  registrar_decision(pregunta, cache, Codigo)
+    ;   observabilidad:inc_contador(cache_miss),
+        retractall(pregunta_cache(Version, Tramite, Codigo, _)),
+        (   catch(con_tiempo(
+                      generar_pregunta_llm(Nombre, NombreCampo, Caption, Tipo,
+                                           Opciones, Generada),
+                      Ms),
                   Error,
                   (   format(user_output, "❌ Error generando pregunta para ~w/~w: ~w~n",
                              [Tramite, Codigo, Error]),
+                      Ms = 0,
                       fail
                   ))
         ->  Pregunta = Generada,
-            assertz(pregunta_cache(Version, Tramite, Codigo, Pregunta))
-        ;   pregunta_deterministica(Paso, Pregunta)
+            assertz(pregunta_cache(Version, Tramite, Codigo, Pregunta)),
+            registrar_decision(pregunta, llm, Codigo, _{latencia_ms:Ms})
+        ;   pregunta_deterministica(Paso, Pregunta),
+            registrar_decision(pregunta, plantilla, Codigo)
         )
     ).
 
