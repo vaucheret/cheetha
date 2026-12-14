@@ -1,4 +1,6 @@
 :- use_module(library(plunit)).
+:- use_module(library(streams), [with_output_to/3]).
+:- use_module(library(uuid)).
 :- use_module('test_support.pl').
 
 /** <module> Tests de observabilidad (fase 2.3).
@@ -14,14 +16,25 @@ de dialogo y de las llamadas al LLM.
 
 %!  capturar_metricas(:Goal, -Dicts) is det.
 %
-%   Ejecuta Goal capturando current_output y devuelve los dicts de todas las
-%   lineas [METRICA] emitidas.
+%   Ejecuta Goal capturando user_output (las metricas van ahi, nunca a
+%   current_output: en los workers HTTP ese stream es la respuesta) y
+%   devuelve los dicts de todas las lineas [METRICA] emitidas.
 capturar_metricas(Goal, Dicts) :-
-    with_output_to(string(Salida), Goal),
+    with_output_to(string(Salida), Goal, [capture([user_output])]),
     split_string(Salida, "\n", " ", Lineas0),
     exclude(==(""), Lineas0, Lineas),
     include(es_linea_metrica, Lineas, Metricas),
     maplist(linea_a_dict, Metricas, Dicts).
+
+%!  archivo_temporal(-Archivo) is det.
+archivo_temporal(Archivo) :-
+    (   getenv('TMPDIR', Base),
+        Base \== ''
+    ->  true
+    ;   Base = '/tmp'
+    ),
+    uuid(U),
+    atomic_list_concat([Base, '/chita-obs-', U, '.log'], Archivo).
 
 es_linea_metrica(Linea) :-
     sub_string(Linea, 0, 10, _, "[METRICA] ").
@@ -107,6 +120,26 @@ test(log_evento_y_error, [setup(observabilidad:reiniciar),
     Error.evento == "error",
     Error.contexto == "/chat",
     Error.error == "error(boom)",
+    !.
+
+test(metrica_no_usa_current_output, [setup(observabilidad:reiniciar),
+                                     cleanup(observabilidad:reiniciar)]) :-
+    % Regresion fase 2.3: en los workers HTTP, current_output es el stream
+    % de la respuesta al cliente.  Si una metrica va ahi, SWI devuelve 500
+    % ("Illegal HTTP parameter: [METRICA] ...").  Se apunta current_output
+    % a un archivo vacio y se verifica que nada llegue ahi.
+    archivo_temporal(Archivo),
+    setup_call_cleanup(
+        open(Archivo, write, Sink),
+        (   set_output(Sink),
+            observabilidad:log_evento(prueba, _{})
+        ),
+        (   set_output(user_output),
+            close(Sink),
+            read_file_to_string(Archivo, Contenido, []),
+            delete_file(Archivo)
+        )),
+    Contenido == "",
     !.
 
 % ——————————————————————————————————————

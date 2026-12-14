@@ -190,7 +190,7 @@ set_provider(gpt4all).     % Meta-Llama-3-8B-Instruct.Q4_0.gguf (localhost:4891)
 
 ### Observabilidad (fase 2.3)
 
-- `observabilidad.pl` emite una línea JSON por decisión en `current_output`, por ejemplo:
+- `observabilidad.pl` emite una línea JSON por decisión en `user_output` (nunca `current_output`: en los workers HTTP ese stream es la respuesta al cliente y escribir ahí devuelve 500), por ejemplo:
   `[METRICA] {"accion":"iniciar_nuevo","evento":"decision","fase":"buscar_tramite","fuente":"dcg","ts":"..."}`
 - Fuentes de decisión: `dcg|llm|fallback` (búsqueda, confirmación, control) y `cache|llm|plantilla` (preguntas). Las llamadas al LLM emiten `evento:"llamada_llm"` con `categoria` `ok|timeout|http_4xx|http_5xx|json_invalido|circuito_abierto`.
 - Contadores: `turnos`, `llm_llamadas`, `llm_fallos`, `llm_reintentos`, `llm_circuito_abierto`, `nlu_dcg`, `nlu_llm`, `nlu_fallback`, `cache_hit`, `cache_miss`, `preguntas_plantilla`, `errores_fase`.

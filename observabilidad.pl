@@ -12,8 +12,12 @@
 
 /** <module> Observabilidad del dialogo de Chita.
 
-Una linea JSON por evento con prefijo `[METRICA]` en current_output, de modo
+Una linea JSON por evento con prefijo `[METRICA]` en user_output, de modo
 que `./chita.sh logs prolog | grep METRICA` muestre decisiones parseables.
+
+Nunca escribir a current_output: en los threads worker del servidor HTTP,
+current_output es el stream de respuesta al cliente y cualquier escritura
+ahi corrompe la respuesta (SWI responde 500 "Illegal HTTP parameter").
 
 Reglas de diseno:
   - No se registran datos personales (UserID, texto del usuario, credenciales).
@@ -149,7 +153,9 @@ log_metrica(Base, Extra) :-
 escribir_metrica(Dict) :-
     catch(atom_json_dict(Atom, Dict, [width(0)]), _,
           Atom = '{"evento":"metrica_invalida"}'),
-    format(current_output, "[METRICA] ~s~n", [Atom]).
+    % user_output, NO current_output: en los workers HTTP current_output es
+    % el stream de la respuesta y escribir ahi produce un 500.
+    format(user_output, "[METRICA] ~s~n", [Atom]).
 
 termino_a_texto(Termino, Texto) :-
     (   string(Termino)
