@@ -121,6 +121,7 @@ test(llm_mock_reintenta_500,
      [ setup(test_support:setup_harness),
        cleanup(test_support:teardown_harness)
      ]) :-
+    setenv('CHITA_LLM_RETRIES', '1'),
     test_support:mock_llm_encolar(http(500, texto("fallo transitorio"))),
     test_support:mock_llm_encolar(texto("respuesta tras retry")),
     chatbot:call_llm_with_context([user-"hola"], Respuesta),

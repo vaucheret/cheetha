@@ -34,6 +34,9 @@
 :- dynamic dialogo_test_hook/1.
 :- multifile dialogo_test_hook/1.
 
+% Fallas recientes del LLM por proveedor (circuit breaker, fase 2.2).
+:- dynamic llm_falla/2.
+
 :- discontiguous procesar_fase/4.
 
 
@@ -1593,18 +1596,17 @@ resolver_intencion_llm(Historia, Pendientes, Tramites, Decision) :-
            [Pendientes, Tramites]),
     historial_para_llm(Historia, 8, Reciente),
     H2 = [system-Prompt|Reciente],
-    (   catch(call_llm_json(H2, R1), Error,
-              (   format(user_output, "❌ LLM búsqueda de trámite falló: ~w~n", [Error]),
-                  fail
-              ))
-    ->  normalizarjson(R1, R),
-        (   parsear_decision_llm(R, D0)
-        ->  normalizar_decision_busqueda(D0, Decision)
-        ;   Decision = _{accion:"preguntar", tramite_id:null, tramite_nuevo:null,
+    llm_json(H2, busqueda, Resultado),
+    (   Resultado = ok(D0)
+    ->  normalizar_decision_busqueda(D0, Decision)
+    ;   Resultado = error(Motivo),
+        (   llm_error_de_formato(Motivo)
+        ->  Decision = _{accion:"preguntar", tramite_id:null, tramite_nuevo:null,
                          respuesta:"No pude interpretar tu pedido. ¿Me contás qué trámite querés realizar?"}
+        ;   reportar_llm_fallido(busqueda, Motivo),
+            Decision = _{accion:"error", tramite_id:null, tramite_nuevo:null,
+                         respuesta:"Lo siento, no pude entender tu respuesta. ¿Podrías aclarar qué trámite te interesa?"}
         )
-    ;   Decision = _{accion:"error", tramite_id:null, tramite_nuevo:null,
-                     respuesta:"Lo siento, no pude entender tu respuesta. ¿Podrías aclarar qué trámite te interesa?"}
     ).
 
 %!  historial_max(-N) is det.
@@ -1679,18 +1681,6 @@ normalizarjson(Texto0, Resp) :-
     ;   Resp = S0
     ).
 
-%!  parsear_decision_llm(+Texto, -Dict) is semidet.
-parsear_decision_llm(Texto, Dict) :-
-    catch(
-        (   atom_json_dict(Texto, D0, []),
-            is_dict(D0)
-        ->  Dict = D0
-        ;   fail
-        ),
-        _,
-        fail
-    ).
-
 normalizar_decision_busqueda(D0, D) :-
     decision_texto(D0, accion, "preguntar", Accion0),
     (   memberchk(Accion0, ["retomar_pendiente","iniciar_nuevo","preguntar","despedida","error"])
@@ -1739,17 +1729,6 @@ sanitizar_respuesta_llm(Texto0, Respuesta) :-
     \+ sub_string(Lower, _, _, _, "como modelo"),
     \+ sub_string(Lower, _, _, _, "as an ai"),
     Respuesta = Texto4.
-
-parsear_decision_intent(Texto, Permitidos, Decision) :-
-    (   catch(atom_json_dict(Texto, D0, []), _, fail),
-        is_dict(D0),
-        get_dict(intent, D0, I0),
-        I0 \== null,
-        catch(a_texto(I0, I), _, fail),
-        memberchk(I, Permitidos)
-    ->  Decision = _{intent:I}
-    ;   Decision = _{intent:"ambiguo"}
-    ).
 
 % Helpers para leer decisiones del LLM sin lanzar existence_error.
 a_texto(Texto, String) :-
@@ -1820,15 +1799,12 @@ resolver_intencion_pos_neg(Historia, Decision) :-
            "El usuario respondió a una confirmación dentro de un trámite.\n\nDebes determinar si la intención es:\n- confirmar_si  (afirmación clara)\n   → ej: \"sí\", \"si\", \"dale\", \"ok\", \"confirmo\", \"adelante\", \"correcto\", \"claro que sí\"\n- confirmar_no  (rechazo claro)\n   → ej: \"no\", \"para nada\", \"no gracias\", \"mejor no\", \"otro\", \"equivocado\"\n- pausar_tramite (quiere dejarlo para después)\n   → ej: \"después\", \"más tarde\", \"lo dejamos para otro momento\"\n- cancelar_tramite (no quiere seguir con el trámite)\n   → ej: \"cancelar\", \"no quiero seguir\", \"me arrepentí\"\n- despedida     (el usuario se está despidiendo)\n   → ej: \"chau\", \"hasta luego\", \"nos vemos\", \"me voy\", \"gracias por todo\"\n- ambiguo       (no queda claro, responde con otra pregunta o duda)\n   → ej: \"no sé\", \"tal vez\", \"depende\", \"cuéntame más\", \"y qué implica\", o una pregunta\n\nRespondé SOLO en JSON, sin texto adicional:\n\n{\n  \"intent\": \"confirmar_si\" | \"confirmar_no\" | \"pausar_tramite\" | \"cancelar_tramite\" | \"despedida\" | \"ambiguo\"\n}", []),
     historial_para_llm(Historia, 8, Reciente),
     H2 = [system-Prompt|Reciente],
-    (   catch(call_llm_json(H2, R0), Error,
-              (   format(user_output, "❌ LLM sí/no falló: ~w~n", [Error]),
-                  fail
-              ))
-    ->  normalizarjson(R0, R),
-        parsear_decision_intent(R,
-            ["confirmar_si","confirmar_no","pausar_tramite","cancelar_tramite",
-             "despedida","ambiguo"], Decision)
-    ;   Decision = _{intent:"ambiguo"}
+    llm_json(H2, confirmacion, Resultado),
+    (   Resultado = ok(Decision)
+    ->  true
+    ;   Resultado = error(Motivo),
+        reportar_llm_fallido(confirmacion, Motivo),
+        Decision = _{intent:"ambiguo"}
     ).
 
 
@@ -1837,14 +1813,12 @@ resolver_intencion_cont(Historia, Decision) :-
            "El usuario está respondiendo durante la ejecución de un trámite.\n\nDeterminá la intención principal del usuario. Opciones válidas:\n\n- continuar          → está respondiendo el dato pedido o dando información solicitada\n   ej: \"mi cuit es 20-12345678-9\", \"sí, tengo turno\", \"es para la calle San Martín 123\"\n- pausar_tramite     → quiere hacerlo después, más tarde, pausar, retomar luego\n   ej: \"después\", \"más tarde\", \"lo dejo para luego\", \"pausa\", \"seguimos después\"\n- cancelar_tramite   → no quiere seguir con el trámite, quiere cancelar\n   ej: \"cancelar\", \"darse de baja\", \"no quiero seguir\", \"me arrepentí\", \"dejá así no más\"\n- despedida          → el usuario se está despidiendo\n   ej: \"chau\", \"hasta luego\", \"nos vemos\", \"me voy\", \"gracias por todo\"\n- ambiguo            → no es clara la intención (pregunta, duda, saludo, etc.)\n\nRespondé SOLO en JSON:\n\n{\n  \"intent\": \"continuar\" | \"pausar_tramite\" | \"cancelar_tramite\" | \"despedida\" | \"ambiguo\"\n}", []),
     historial_para_llm(Historia, 8, Reciente),
     H2 = [system-Prompt|Reciente],
-    (   catch(call_llm_json(H2, R0), Error,
-              (   format(user_output, "❌ LLM control de trámite falló: ~w~n", [Error]),
-                  fail
-              ))
-    ->  normalizarjson(R0, R),
-        parsear_decision_intent(R,
-            ["continuar","pausar_tramite","cancelar_tramite","despedida","ambiguo"], Decision)
-    ;   Decision = _{intent:"ambiguo"}
+    llm_json(H2, control, Resultado),
+    (   Resultado = ok(Decision)
+    ->  true
+    ;   Resultado = error(Motivo),
+        reportar_llm_fallido(control, Motivo),
+        Decision = _{intent:"ambiguo"}
     ).
 
 
@@ -1856,21 +1830,64 @@ resolver_intencion_cont(Historia, Decision) :-
 call_llm_with_context(HistMsgs, Response) :-
     call_llm(HistMsgs, _{}, Response).
 
-% Variante para los clasificadores que esperan JSON.  El modo JSON se
-% habilita solo en proveedores que lo soportan; en el resto el parseo
-% tolerante de normalizarjson/2 hace el trabajo.
+%!  call_llm(+HistMsgs, +Extra, -Response) is det.
+%
+%   Camino de texto libre (preguntas y repreguntas).  Comparte reintentos,
+%   timeout y circuit breaker con llm_json/3.  Si el proveedor falla, lanza
+%   error(llm_fallo(Motivo), _) para que el llamador use su respaldo
+%   determinista.
+call_llm(HistMsgs, Extra, Response) :-
+    current_provider(Provider),
+    llm_request(HistMsgs, Extra, JSONDICT),
+    llm_llamar(Provider, JSONDICT, Resultado),
+    (   Resultado = ok(Response)
+    ->  true
+    ;   Resultado = error(Motivo),
+        throw(error(llm_fallo(Motivo), _))
+    ).
+
+% Variante historica usada por los tests del transporte: habilita el modo
+% JSON en proveedores que lo soportan.
 call_llm_json(HistMsgs, Response) :-
     call_llm(HistMsgs, _{response_format: _{type:"json_object"}}, Response).
 
-call_llm(HistMsgs, Extra, Response) :-
+%!  llm_json(+Historia, +Esquema, -Resultado) is det.
+%
+%   Contrato unico para las clasificaciones del LLM.  Resultado es
+%   ok(Dict) con las claves obligatorias del esquema, o error(Motivo):
+%     sin_provider | circuito_abierto(Provider) | transporte(Error)
+%     llm_http_status(Status) | respuesta_invalida | respuesta_no_json
+%     esquema_invalido(Esquema) | esquema_desconocido(Esquema)
+%     excepcion(Error)
+%   Nunca lanza ni propaga la excepcion del transporte.
+llm_json(Historia, Esquema, Resultado) :-
+    (   memberchk(Esquema, [busqueda, confirmacion, control])
+    ->  catch(llm_json_1(Historia, Esquema, Resultado0), Error,
+              Resultado0 = error(excepcion(Error))),
+        Resultado = Resultado0
+    ;   Resultado = error(esquema_desconocido(Esquema))
+    ).
+
+llm_json_1(Historia, Esquema, Resultado) :-
+    (   current_provider(Provider), provider_data(Provider, _, _, _)
+    ->  llm_request(Historia, _{response_format: _{type:"json_object"}}, JSONDICT),
+        llm_llamar(Provider, JSONDICT, Llamada),
+        (   Llamada = ok(Texto)
+        ->  validar_respuesta_llm(Esquema, Texto, Resultado)
+        ;   Llamada = error(Motivo),
+            Resultado = error(Motivo)
+        )
+    ;   Resultado = error(sin_provider)
+    ).
+
+llm_request(HistMsgs, Extra, JSONDICT) :-
     current_provider(Provider),
     provider_data(Provider, Model, _, _),
     build_json_dict(HistMsgs, Model, BaseDict),
     (   provider_json_mode(Provider)
     ->  put_dict(Extra, BaseDict, JSONDICT)
     ;   JSONDICT = BaseDict
-    ),
-    llm_intento(Provider, JSONDICT, 1, Response).
+    ).
 
 provider_json_mode(mock).
 provider_json_mode(openai).
@@ -1890,49 +1907,169 @@ llm_transporte(Provider, JSONDICT, ReplyDict, Status) :-
         ->  throw(error(mock_sin_respuesta, _))
         ;   provider_data(Provider, _, EnvVarForKey, ApiUrl),
             getenv(EnvVarForKey, Key),
+            llm_timeout(Segundos),
             http_post(ApiUrl,
                       json(JSONDICT),
                       ReplyDict,
                       [ authorization(bearer(Key)),
                         application/json,
-                        timeout(15),
+                        timeout(Segundos),
                         status_code(Status)
                       ])
         )
     ).
 
-llm_intento(Provider, JSONDICT, Intento, Response) :-
-    catch(
-        (   llm_transporte(Provider, JSONDICT, ReplyDict, Status),
-            (   Status >= 200, Status < 300
-            ->  (   llm_extraer_respuesta(ReplyDict, Response)
-                ->  true
-                ;   throw(error(llm_respuesta_invalida, _))
-                )
-            ;   throw(error(llm_http_status(Status), _))
-            )
-        ),
-        Error,
-        (   format(user_output, "❌ LLM intento ~w falló: ~w~n", [Intento, Error]),
-            (   Intento < 2,
-                llm_reintentable(Error)
-            ->  llm_intento(Provider, JSONDICT, 2, Response)
-            ;   fail
-            )
+% ——————————————————————————————————————
+% Reintentos, backoff y circuit breaker (fase 2.2)
+% ——————————————————————————————————————
+
+%!  llm_llamar(+Provider, +JSONDICT, -Resultado) is det.
+%
+%   Resultado = ok(Texto) | error(Motivo).  Reintenta solo timeouts, 429 y
+%   5xx, hasta CHITA_LLM_RETRIES veces (default 1) con espera exponencial
+%   CHITA_LLM_BACKOFF_MS (default 500).  Si el proveedor acumula
+%   CHITA_LLM_FAILS fallas dentro de CHITA_LLM_COOLDOWN segundos, las
+%   llamadas devuelven error(circuito_abierto(Provider)) sin tocar la red.
+llm_llamar(Provider, JSONDICT, Resultado) :-
+    (   llm_circuito_abierto(Provider)
+    ->  Resultado = error(circuito_abierto(Provider))
+    ;   llm_reintentos(Max),
+        llm_intento(Provider, JSONDICT, 1, Max, Resultado0),
+        (   Resultado0 = ok(_)
+        ->  llm_registrar_exito(Provider),
+            Resultado = Resultado0
+        ;   llm_registrar_falla(Provider),
+            Resultado = Resultado0
         )
     ).
 
-% Se reintenta una vez ante timeout, 429 o 5xx.  Un 4xx distinto de 429
-% no se reintenta porque la petición está mal formada.
-llm_reintentable(error(mock_sin_respuesta, _)) :-
-    !,
-    fail.
-llm_reintentable(error(llm_http_status(Status), _)) :-
-    !,
+llm_intento(Provider, JSONDICT, Intento, Max, Resultado) :-
+    catch(llm_llamada(Provider, JSONDICT, Resultado0), Error,
+          Resultado0 = error(transporte(Error))),
+    (   Resultado0 = error(Motivo),
+        Intento =< Max,
+        llm_reintentable_motivo(Motivo)
+    ->  format(user_output, "⚠ LLM ~w intento ~w falló (~w); reintentando~n",
+               [Provider, Intento, Motivo]),
+        llm_espera_reintento(Intento),
+        Intento1 is Intento + 1,
+        llm_intento(Provider, JSONDICT, Intento1, Max, Resultado)
+    ;   Resultado = Resultado0
+    ).
+
+llm_llamada(Provider, JSONDICT, Resultado) :-
+    llm_transporte(Provider, JSONDICT, ReplyDict, Status),
+    (   Status >= 200, Status < 300
+    ->  (   llm_extraer_respuesta(ReplyDict, Texto)
+        ->  Resultado = ok(Texto)
+        ;   Resultado = error(respuesta_invalida)
+        )
+    ;   Resultado = error(llm_http_status(Status))
+    ).
+
+% Solo se reintentan fallas transitorias.  Un 4xx distinto de 429 no se
+% reintenta porque la peticion esta mal formada.
+llm_reintentable_motivo(transporte(Error)) :-
+    (   Error = error(timeout_error(_, _), _)
+    ;   Error = timeout_error(_, _)
+    ).
+llm_reintentable_motivo(llm_http_status(Status)) :-
     (   Status == 429
     ;   Status >= 500
     ).
-llm_reintentable(_).
+
+llm_espera_reintento(Intento) :-
+    llm_backoff_ms(Base),
+    Espera is Base * (2 ** (Intento - 1)),
+    (   Espera > 0
+    ->  sleep(Espera / 1000)
+    ;   true
+    ).
+
+%!  llm_reiniciar_circuito is det.
+%
+%   Limpia las fallas registradas (tests y recuperacion manual).
+llm_reiniciar_circuito :-
+    retractall(llm_falla(_, _)).
+
+llm_circuito_abierto(Provider) :-
+    llm_fails(Max),
+    llm_cooldown(Cooldown),
+    get_time(Now),
+    findall(T, (llm_falla(Provider, T), Now - T < Cooldown), Fallas),
+    length(Fallas, Cantidad),
+    Cantidad >= Max.
+
+llm_registrar_exito(Provider) :-
+    retractall(llm_falla(Provider, _)).
+
+llm_registrar_falla(Provider) :-
+    get_time(Now),
+    assertz(llm_falla(Provider, Now)),
+    llm_cooldown(Cooldown),
+    Limite is Now - Cooldown,
+    findall(T, (llm_falla(Provider, T), T < Limite), Viejas),
+    forall(member(T, Viejas), retract(llm_falla(Provider, T))).
+
+% Configuracion por entorno.  Valores invalidos caen al default.
+llm_timeout(N) :- env_entero('CHITA_LLM_TIMEOUT', 15, 1, N).
+llm_reintentos(N) :- env_entero('CHITA_LLM_RETRIES', 1, 0, N).
+llm_backoff_ms(N) :- env_entero('CHITA_LLM_BACKOFF_MS', 500, 0, N).
+llm_fails(N) :- env_entero('CHITA_LLM_FAILS', 3, 1, N).
+llm_cooldown(N) :- env_entero('CHITA_LLM_COOLDOWN', 60, 1, N).
+llm_max_tokens(N) :- env_entero('CHITA_LLM_MAX_TOKENS', 300, 1, N).
+
+env_entero(Nombre, Default, Min, Valor) :-
+    (   getenv(Nombre, Texto),
+        Texto \== '',
+        catch(a_entero(Texto, V0), _, fail),
+        V0 >= Min
+    ->  Valor = V0
+    ;   Valor = Default
+    ).
+
+% ——————————————————————————————————————
+% Validacion de esquemas
+% ——————————————————————————————————————
+
+%!  validar_respuesta_llm(+Esquema, +Texto, -Resultado) is det.
+validar_respuesta_llm(Esquema, Texto, Resultado) :-
+    (   normalizarjson(Texto, R),
+        catch(atom_json_dict(R, Dict, []), _, fail),
+        is_dict(Dict)
+    ->  (   validar_esquema_llm(Esquema, Dict)
+        ->  Resultado = ok(Dict)
+        ;   Resultado = error(esquema_invalido(Esquema))
+        )
+    ;   Resultado = error(respuesta_no_json)
+    ).
+
+validar_esquema_llm(busqueda, D) :-
+    llm_texto_obligatorio(D, accion, Accion),
+    memberchk(Accion, ["retomar_pendiente", "iniciar_nuevo", "preguntar",
+                       "despedida", "error"]).
+validar_esquema_llm(confirmacion, D) :-
+    llm_texto_obligatorio(D, intent, Intent),
+    memberchk(Intent, ["confirmar_si", "confirmar_no", "pausar_tramite",
+                       "cancelar_tramite", "despedida", "ambiguo"]).
+validar_esquema_llm(control, D) :-
+    llm_texto_obligatorio(D, intent, Intent),
+    memberchk(Intent, ["continuar", "pausar_tramite", "cancelar_tramite",
+                       "despedida", "ambiguo"]).
+
+llm_texto_obligatorio(D, Clave, Valor) :-
+    is_dict(D),
+    catch(get_dict(Clave, D, V0), _, fail),
+    V0 \== null,
+    catch(a_texto(V0, V), _, fail),
+    V \== "",
+    Valor = V.
+
+llm_error_de_formato(respuesta_no_json).
+llm_error_de_formato(esquema_invalido(_)).
+
+reportar_llm_fallido(Contexto, Motivo) :-
+    format(user_output, "❌ LLM ~w: ~w~n", [Contexto, Motivo]).
 
 llm_extraer_respuesta(ReplyDict0, Response) :-
     (   is_dict(ReplyDict0)
@@ -1958,8 +2095,10 @@ llm_extraer_respuesta(ReplyDict0, Response) :-
 
 build_json_dict(Msgs, Model, _{
                     model: Model,
-                    messages: MessagesList
+                    messages: MessagesList,
+                    max_tokens: MaxTokens
 }) :-
+    llm_max_tokens(MaxTokens),
     maplist(to_message_obj, Msgs, MessagesList).
 
 
