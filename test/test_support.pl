@@ -5,10 +5,12 @@
 			      turno/2,
 			      turno/3,
 			      turno_crudo/2,
+			      turno_crudo/3,
 			      usuario_test/1,
 			      fase_actual/1,
 			      fase_actual/2,
 			      estado_actual/3,
+			      historial_de/2,
 
 			      db_path/1,
 			      cache_path/1,
@@ -22,8 +24,17 @@
 			      mock_llm_limpiar/0,
 			      mock_llm_llamadas/1,
 
+			      encolar_hook_dialogo/1,
+			      hook_dialogo_limpiar/0,
+			      exportacion_fallida/0,
 			      exportaciones/1,
-			      exportaciones_limpiar/0
+			      exportaciones_limpiar/0,
+
+			      contador_iniciar/0,
+			      contador_valor/1,
+			      contador_una_vez/0,
+			      contador_muchas/1,
+			      contador_concurrente/2
 			  ]).
 
 /** <module> Soporte para los tests de Chita.
@@ -72,9 +83,13 @@ unidad y dejarian estado compartido entre tests.
 :- dynamic mock_llm_respuesta/1.
 :- dynamic mock_llm_llamada/2.
 :- dynamic exportacion/5.
+:- dynamic exportacion_fallida/0.
+:- dynamic dialogo_hook/1.
+:- dynamic contador_prueba/1.
 
 :- multifile chatbot:llm_transporte_hook/4.
 :- multifile chatbot:exportar_tramite_hook/5.
+:- multifile chatbot:dialogo_test_hook/1.
 
 % El hook del LLM consume la cola FIFO.  Si no hay respuestas, falla de forma
 % ruidosa (el resolver de turno cae a su fallback determinista).
@@ -82,8 +97,70 @@ chatbot:llm_transporte_hook(Provider, JSONDICT, Reply, Status) :-
     mock_llm_siguiente(Provider, JSONDICT, Reply, Status).
 
 % El hook de exportacion captura el payload y evita llamar al bridge de Kafka.
+% Los tests de robustez pueden activar exportacion_fallida/0 para simular que
+% el motor no responde.
 chatbot:exportar_tramite_hook(UserID, Tramite, TramiteID, Token, Contexto) :-
-    assertz(exportacion(UserID, Tramite, TramiteID, Token, Contexto)).
+    (   exportacion_fallida
+    ->  throw(error(exportacion_fallida(kafka), contexto(test_support)))
+    ;   assertz(exportacion(UserID, Tramite, TramiteID, Token, Contexto))
+    ).
+
+% Hook de concurrencia: consume una goal de la cola.  Las goals corren con el
+% mutex del usuario tomado, justo despues de leer el estado.
+chatbot:dialogo_test_hook(_UserID) :-
+    retract(dialogo_hook(Goal)),
+    call(Goal).
+
+encolar_hook_dialogo(Goal) :-
+    assertz(dialogo_hook(Goal)).
+
+hook_dialogo_limpiar :-
+    retractall(dialogo_hook(_)).
+
+
+% ——————————————————————————————————————
+% Contador para el test de exclusion mutua
+% ——————————————————————————————————————
+
+% Vive en este modulo (no en el modulo del test) para que PLUnit no lo
+% reubique: los cuerpos de test corren calificados al modulo de la unidad.
+contador_iniciar :-
+    retractall(contador_prueba(_)),
+    assertz(contador_prueba(0)).
+
+contador_valor(V) :-
+    contador_prueba(V).
+
+% Lectura + pausa + escritura: sin mutex, los hilos pierden actualizaciones.
+contador_una_vez :-
+    retract(contador_prueba(V0)),
+    sleep(0.001),
+    V is V0 + 1,
+    assertz(contador_prueba(V)).
+
+contador_muchas(0) :-
+    !.
+contador_muchas(N) :-
+    chatbot:con_usuario("usuario_mutex", contador_una_vez),
+    N1 is N - 1,
+    contador_muchas(N1).
+
+%!  contador_concurrente(+Hilos, +Veces) is det.
+%
+%   Lanza Hilos threads, cada uno incrementando Veces bajo el mutex del
+%   usuario, y espera a que terminen.  Falla si algun thread fallo.
+contador_concurrente(Hilos, Veces) :-
+    contador_iniciar,
+    findall(Id,
+            (   between(1, Hilos, _),
+                thread_create(contador_muchas(Veces), Id, [])
+            ),
+            Ids),
+    maplist(esperar_thread, Ids).
+
+esperar_thread(Id) :-
+    thread_join(Id, Estado),
+    Estado == true.
 
 
 % ——————————————————————————————————————
@@ -96,6 +173,7 @@ setup_harness :-
     guardar_env('CHITA_CACHE_FILE'),
     guardar_env('CHITA_NLU_MODE'),
     guardar_env('CHITA_PREGUNTAS_LLM'),
+    guardar_env('CHITA_HIST_MAX'),
     crear_dir_harness(Dir),
     assertz(harness_dir(Dir)),
     db_de(Dir, Db),
@@ -104,11 +182,13 @@ setup_harness :-
     setenv('CHITA_CACHE_FILE', Cache),
     setenv('CHITA_NLU_MODE', 'rules'),
     setenv('CHITA_PREGUNTAS_LLM', '0'),
+    catch(unsetenv('CHITA_HIST_MAX'), _, true),
     catch(chatbot:set_provider(mock), _, true),
     persistencia:init_db(Db),
     cargar_fixtures,
     limpiar_cache,
     mock_llm_limpiar,
+    hook_dialogo_limpiar,
     exportaciones_limpiar.
 
 teardown_harness :-
@@ -116,6 +196,7 @@ teardown_harness :-
     limpiar_fixtures,
     limpiar_cache,
     mock_llm_limpiar,
+    hook_dialogo_limpiar,
     exportaciones_limpiar,
     (   retract(harness_dir(Dir))
     ->  catch(delete_directory_and_contents(Dir), _, true)
@@ -209,6 +290,10 @@ turno(UserID, Texto, Respuesta) :-
 %   estado en vez de cortar la conversacion.
 turno_crudo(Texto, Respuesta) :-
     usuario_test(UserID),
+    turno_crudo(UserID, Texto, Respuesta).
+
+%!  turno_crudo(+UserID, +Texto, -Respuesta) is det.
+turno_crudo(UserID, Texto, Respuesta) :-
     texto_normalizado(Texto, Normalizado),
     chatbot:dialogo(UserID, Normalizado, Respuesta0),
     texto_de(Respuesta0, Respuesta).
@@ -225,6 +310,10 @@ fase_actual(UserID, Fase) :-
 
 estado_actual(UserID, Fase, Contexto) :-
     persistencia:estado(UserID, Fase, Contexto, _).
+
+historial_de(UserID, Historia) :-
+    persistencia:estado(UserID, _, Contexto, _),
+    get_dict(historia, Contexto, Historia).
 
 texto_normalizado(Texto, Normalizado) :-
     (   string(Texto)
@@ -321,4 +410,5 @@ exportaciones(Exportaciones) :-
             Exportaciones).
 
 exportaciones_limpiar :-
-    retractall(exportacion(_, _, _, _, _)).
+    retractall(exportacion(_, _, _, _, _)),
+    retractall(exportacion_fallida).

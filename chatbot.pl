@@ -16,6 +16,7 @@
 :- use_module(library(uuid), [uuid/1]).
 :- use_module(library(date), [parse_time/2]).
 :- use_module(library(url)).
+:- use_module(library(prolog_stack)).
 
 
 
@@ -29,6 +30,9 @@
 :- multifile llm_transporte_hook/4.
 :- dynamic exportar_tramite_hook/5.
 :- multifile exportar_tramite_hook/5.
+% Seam para tests de concurrencia: en produccion no tiene clausulas.
+:- dynamic dialogo_test_hook/1.
+:- multifile dialogo_test_hook/1.
 
 :- discontiguous procesar_fase/4.
 
@@ -54,12 +58,38 @@ set_provider(Provider) :-   % openai , deepseek , gemini or groq
     retractall(current_provider(_)),
     assertz(current_provider(Provider)).
 
+:- meta_predicate con_catalogo(0).
+
 actualizar_listado_de_tramites :-
+    con_catalogo(actualizar_listado_de_tramites_sin_lock).
+
+actualizar_listado_de_tramites_sin_lock :-
     retractall(tramite_json:tramite_codigo_nombre_descripcion_motor(_, _, _, _)),
     retractall(tramite_json:flujo_tramite_codigo_pasos(_, _)),
     cargar_tramite_desde_ril,
     cargar_tramites_from_url2,
     cargar_tramites.
+
+%!  con_catalogo(:Goal) is semidet.
+%
+%   Serializa las actualizaciones del catalogo (Accion 5 de Kafka).  No usa
+%   el mutex de usuario: el catalogo es global.
+con_catalogo(Goal) :-
+    with_mutex(chita_catalogo, Goal).
+
+%!  con_usuario(+UserID, :Goal) is semidet.
+%
+%   Serializa los turnos de un mismo usuario con un pool fijo de 64 mutexes.
+%   library(persistency) solo garantiza atomicidad por operacion: las
+%   secuencias leer-decidir-escribir de un turno necesitan este lock.
+%   Dos usuarios distintos pueden compartir mutex; eso solo serializa turnos
+%   independientes de vez en cuando.
+:- meta_predicate con_usuario(+, 0).
+con_usuario(UserID, Goal) :-
+    term_hash(UserID, Hash),
+    Indice is Hash mod 64,
+    atomic_list_concat([chita_usuario, Indice], '_', Mutex),
+    with_mutex(Mutex, Goal).
 
 start_server(Provider, Port) :-
     set_provider(Provider),
@@ -135,13 +165,125 @@ handle_agent_card(_Request) :-
 
 
 
+% ——————————————————————————————————————
+% Entrada HTTP defensiva
+% ——————————————————————————————————————
+
+%!  leer_json_request(+Request, -Dict) is semidet.
+%
+%   Lee el cuerpo JSON y exige que sea un objeto.  Un cuerpo mal formado o
+%   que no sea un objeto falla sin propagar la excepcion, para que el handler
+%   responda 400 en vez de cortar el worker HTTP.
+leer_json_request(Request, Dict) :-
+    catch(http_read_json_dict(Request, Dict0), _, fail),
+    is_dict(Dict0),
+    Dict = Dict0.
+
+%!  texto_http(+Valor, -Texto) is semidet.
+texto_http(Valor, Texto) :-
+    Valor \== null,
+    (   string(Valor)
+    ->  Texto = Valor
+    ;   atom(Valor)
+    ->  atom_string(Valor, Texto)
+    ).
+
+%!  campo_texto(+Dict, +Clave, -Texto) is det.
+%
+%   Lectura tolerante: clave ausente, null o de otro tipo devuelve "".
+campo_texto(Dict, Clave, Texto) :-
+    (   catch(json_get_case(Dict, Clave, Valor), _, fail),
+        texto_http(Valor, Texto0)
+    ->  Texto = Texto0
+    ;   Texto = ""
+    ).
+
+%!  campo_crudo(+Dict, +Clave, +Default, -Valor) is det.
+campo_crudo(Dict, Clave, Default, Valor) :-
+    (   catch(json_get_case(Dict, Clave, Valor0), _, fail)
+    ->  Valor = Valor0
+    ;   Valor = Default
+    ).
+
+%!  boolean_http(+Valor, -Booleano) is semidet.
+boolean_http(true, true).
+boolean_http(false, false).
+boolean_http("true", true).
+boolean_http("false", false).
+
+json_booleano(Dict, Clave, Booleano) :-
+    catch(json_get_case(Dict, Clave, Valor), _, fail),
+    boolean_http(Valor, Booleano).
+
+%!  a_entero(+Valor, -Entero) is semidet.
+a_entero(Valor, Entero) :-
+    (   integer(Valor)
+    ->  Entero = Valor
+    ;   atom(Valor)
+    ->  catch(atom_number(Valor, Entero), _, fail)
+    ;   string(Valor)
+    ->  catch(number_string(Entero, Valor), _, fail)
+    ).
+
+validar_mensaje(Request, UserID, Text) :-
+    leer_json_request(Request, In),
+    validar_mensaje_dict(In, UserID, Text).
+
+validar_mensaje_dict(In, UserID, Text) :-
+    catch(get_dict(message, In, Mensaje), _, fail),
+    is_dict(Mensaje),
+    catch(get_dict(user_id, Mensaje, U0), _, fail),
+    texto_http(U0, UserID),
+    catch(get_dict(text, Mensaje, T0), _, fail),
+    texto_http(T0, Text).
+
+validar_mensaje_a2a(Request, UserID, Text, TaskID) :-
+    leer_json_request(Request, In),
+    validar_mensaje_dict(In, UserID, Text),
+    campo_texto(In, task_id, TaskID).
+
+validar_notificacion(Request, UserID, TramiteID, Resultado) :-
+    leer_json_request(Request, In),
+    campo_texto(In, user_id, UserID),
+    campo_texto(In, tramite_id, TramiteID),
+    catch(get_dict(resultado, In, Resultado0), _, fail),
+    is_dict(Resultado0),
+    Resultado = Resultado0.
+
+validar_identificacion(Request, In, CredentialID) :-
+    leer_json_request(Request, In),
+    catch(json_get_case(In, credentialID, C0), _, fail),
+    texto_http(C0, CredentialID).
+
+reply_bad_request(Mensaje) :-
+    reply_json_dict(_{ status:"error", message:Mensaje },
+                    [status(400), encoding(utf8)]).
+
+reply_internal_error(Mensaje) :-
+    reply_json_dict(_{ status:"error", message:Mensaje },
+                    [status(500), encoding(utf8)]).
+
+%   Los errores internos se reportan sin UserID (PII).  El stack lo agrega
+%   catch_with_backtrace/3 en dialogo_sin_lock/3.
+reportar_error(Contexto, Error) :-
+    format(user_output, "❌ Error en ~w~n", [Contexto]),
+    catch(print_message(error, Error), _, true).
+
+
+% ——————————————————————————————————————
+% Callback de identificacion (DIDComm/Sovra)
+% ——————————————————————————————————————
+
 handle_identificacion(Request) :-
-    http_read_json_dict(Request, In),
-    %%%%%%% log %%%%%%%%
-    format(user_output, "entro identifiacion ~n", []),
-    %%%%%%% log %%%%%%%%
-    format(user_output, "datos de identificacion recibidos ~w~n", [In]),
-    json_get_case(In, credentialID, CredentialID),
+    (   validar_identificacion(Request, In, CredentialID)
+    ->  catch(procesar_identificacion(In, CredentialID), Error,
+              (   reportar_error("/identificacion_usuario", Error),
+                  reply_internal_error("Error procesando la identificación")
+              ))
+    ;   reply_bad_request("Datos de identificación inválidos")
+    ).
+
+procesar_identificacion(In, CredentialID) :-
     (   retract_identificacion_pendiente(CredentialID, UserID)
     ->  continuar_identificacion(In, UserID)
     ;   format(user_output, "Aviso: callback sin identificacion pendiente: ~w~n", [CredentialID]),
@@ -149,139 +291,245 @@ handle_identificacion(Request) :-
     ).
 
 continuar_identificacion(In, UserID) :-
-    json_get_case(In, verificada, Verificada),
-    format(user_output, "respuesta ~a~n", [Verificada]),
-
+    (   json_booleano(In, verificada, Verificada)
+    ->  true
+    ;   Verificada = false
+    ),
     (   Verificada == true
-    ->
-            json_get_case(In, token, Token),
-            json_get_case(In, vencimiento, Vencimiento),
-            assert_usuario_identificado(UserID, Token, Vencimiento),
-            (   retract_tramite_en_espera(UserID, CodigoTramite, TramiteID, Contexto)
-            ->  Contexto.auth_required = true,
-                tramite_codigo_nombre_descripcion_motor(CodigoTramite, Nombre, _, DictMotor),
-                flujo_tramite_codigo_pasos(DictMotor.codigochita, P),
-                ( estado(UserID, _, _, _) ->
-                      assert_tramite_pendiente(UserID, TramiteID, Contexto, P),
-                      enviar_resultado(UserID, Contexto,
-                                       "Trámite en pausa. Escribí «continuar» para retomarlo.",
-                                       "input-required", null)
-                ;
-
-                  ejecutar_tramite(UserID, Contexto, P,
-                                   "Identificación exitosa. Retomando tu trámite pendiente. «~w». ~s", Nombre, Mensaje),
-                  (   P == [] -> EstadoRetoma = "working" ; EstadoRetoma = "input-required"   ),
-                  enviar_resultado(UserID, Contexto, Mensaje, EstadoRetoma, null)
-                ),
-                reply_json_dict(_{ status: "ok", message: "Identificación exitosa" }, [encoding(utf8)])
-            ;   reply_json_dict(_{ status: "ok", message: "Identificación registrada; sin trámite pendiente para retomar" }, [encoding(utf8)])
-            )
-
+    ->  campo_texto(In, token, Token),
+        (   Token == ""
+        ->  reply_bad_request("Identificación sin token")
+        ;   campo_crudo(In, vencimiento, "", Vencimiento),
+            con_usuario(UserID,
+                        continuar_identificacion_lock(UserID, Token, Vencimiento, Accion)),
+            ejecutar_accion_identificacion(Accion, UserID)
+        )
     ;   reply_json_dict(_{ status: "error", message: "Identificación fallida" }, [encoding(utf8)])
     ).
 
+%!  continuar_identificacion_lock(+UserID, +Token, +Vencimiento, -Accion) is det.
+%
+%   Seccion critica: registra la credencial y decide si el tramite en espera
+%   se reanuda o queda pendiente.  El envio al usuario queda fuera del mutex.
+continuar_identificacion_lock(UserID, Token, Vencimiento, Accion) :-
+    assert_usuario_identificado(UserID, Token, Vencimiento),
+    (   retract_tramite_en_espera(UserID, CodigoTramite, TramiteID, Contexto)
+    ->  catch(continuar_identificacion_espera(UserID, CodigoTramite, TramiteID, Contexto, Accion),
+              Error,
+              (   catch(assert_tramite_en_espera(UserID, CodigoTramite, TramiteID, Contexto), _, true),
+                  throw(Error)
+              ))
+    ;   Accion = registrada
+    ).
+
+continuar_identificacion_espera(UserID, CodigoTramite, TramiteID, Contexto, Accion) :-
+    ContextoAuth = Contexto.put(auth_required, true),
+    tramite_codigo_nombre_descripcion_motor(CodigoTramite, Nombre, _, DictMotor),
+    flujo_tramite_codigo_pasos(DictMotor.codigochita, Pasos),
+    (   estado(UserID, _, _, _)
+    ->  assert_tramite_pendiente(UserID, TramiteID, ContextoAuth, Pasos),
+        Accion = en_pausa(ContextoAuth)
+    ;   ejecutar_tramite(UserID, ContextoAuth, Pasos,
+                         "Identificación exitosa. Retomando tu trámite pendiente. «~w». ~s",
+                         Nombre, Mensaje),
+        (   Pasos == []
+        ->  Estado = "working"
+        ;   Estado = "input-required"
+        ),
+        Accion = ejecutar(ContextoAuth, Mensaje, Estado)
+    ).
+
+ejecutar_accion_identificacion(registrada, _UserID) :-
+    reply_json_dict(_{ status: "ok", message: "Identificación registrada; sin trámite pendiente para retomar" }, [encoding(utf8)]).
+ejecutar_accion_identificacion(en_pausa(Contexto), UserID) :-
+    enviar_resultado(UserID, Contexto,
+                     "Trámite en pausa. Escribí «continuar» para retomarlo.",
+                     "input-required", null),
+    reply_json_dict(_{ status: "ok", message: "Identificación exitosa" }, [encoding(utf8)]).
+ejecutar_accion_identificacion(ejecutar(Contexto, Mensaje, Estado), UserID) :-
+    enviar_resultado(UserID, Contexto, Mensaje, Estado, null),
+    reply_json_dict(_{ status: "ok", message: "Identificación exitosa" }, [encoding(utf8)]).
+
+
+% ——————————————————————————————————————
+% Notificaciones asincronicas (Kafka/DIDComm)
+% ——————————————————————————————————————
 
 handle_notificacion(Request) :-
-    http_read_json_dict(Request, In),
-    %%%%%% log %%%%%%%%
-    format(user_output, "entro notificacion ~n", []),
-    %%%%%% log %%%%%%%%
-    UserID = In.user_id,
-    TramiteID = In.tramite_id,
-    Mensaje = In.resultado,
-    %%%%%% log %%%%%%%%
-    % format(user_output,"con este mensaje ~w~n",[Mensaje]),
-    % format(user_output,"con este usuario y tramite ~w ~w~n",[UserID,TramiteID]),
+    (   validar_notificacion(Request, UserID, TramiteID, Mensaje)
+    ->  catch(procesar_notificacion(UserID, TramiteID, Mensaje, Resultado), Error,
+              (   reportar_error("/notificacion_tramite", Error),
+                  Resultado = error("Error procesando la notificación")
+              )),
+        responder_notificacion(Resultado, UserID)
+    ;   reply_bad_request("Notificación inválida")
+    ).
 
-    %%%%%% log %%%%%%%%
-    (
-        Mensaje.'Accion' == 5
-    ->
-            actualizar_listado_de_tramites,
-            reply_json_dict(_{ status: "ok" }, [encoding(utf8)])
-    ;
-        (
-            atom_string(TramiteIDA, TramiteID),
-            format(user_output, "y con este Tramite ~a~n", [TramiteIDA]),
+%!  procesar_notificacion(+UserID, +TramiteID, +Mensaje, -Resultado) is det.
+%
+%   Decide el efecto de una notificacion sin enviar nada al usuario.  Las
+%   acciones 1/2/4 se serializan con el mutex del usuario; la 5 actualiza el
+%   catalogo con el mutex global.
+procesar_notificacion(UserID, TramiteID, Mensaje, Resultado) :-
+    (   accion_notificacion(Mensaje, Accion)
+    ->  procesar_notificacion_accion(UserID, TramiteID, Mensaje, Accion, Resultado)
+    ;   Resultado = accion_invalida
+    ).
+
+procesar_notificacion_accion(_UserID, _TramiteID, _Mensaje, 5, Resultado) :-
+    !,
+    (   catch(con_catalogo(actualizar_listado_de_tramites), Error,
+              (   reportar_error("catalogo", Error),
+                  fail
+              ))
+    ->  Resultado = ok
+    ;   Resultado = error("No se pudo actualizar el catálogo")
+    ).
+procesar_notificacion_accion(UserID, TramiteID, _Mensaje, _Accion, incompleta) :-
+    (   UserID == ""
+    ;   TramiteID == ""
+    ),
+    !.
+procesar_notificacion_accion(UserID, TramiteID, Mensaje, Accion, Resultado) :-
+    atom_string(TramiteIDA, TramiteID),
+    con_usuario(UserID,
+                procesar_notificacion_usuario(UserID, TramiteIDA, Mensaje, Accion, Resultado)).
+
+accion_notificacion(Mensaje, Accion) :-
+    campo_crudo(Mensaje, accion, none, Valor),
+    Valor \== none,
+    a_entero(Valor, Accion).
+
+%!  procesar_notificacion_usuario(+UserID, +TramiteIDA, +Mensaje, +Accion, -Resultado) is det.
+%
+%   Bajo el mutex del usuario: retira el tramite en espera y aplica la accion.
+%   Si la accion lanza una excepcion, el tramite vuelve a quedar en espera
+%   para que un reintento del motor no lo pierda.
+procesar_notificacion_usuario(UserID, TramiteIDA, Mensaje, Accion, Resultado) :-
+    (   memberchk(Accion, [1, 2, 4])
+    ->  (   tramite_en_espera(UserID, Tramite, TramiteIDA, Contexto),
             retract_tramite_en_espera(UserID, Tramite, TramiteIDA, Contexto)
-        ->
-                (    Mensaje.'Accion' == 1
-                ->
-                         format(user_output, "aca entroe ~n", []),
-                         ContextoNuevo = Contexto.put(topic, Mensaje.'TopicoKafkaEE')
-                                         .put(tramiteid, TramiteIDA)
-                                         .put(url, Mensaje.'URLKafkaEE')
-                                         .put(topicomotor, Mensaje.'TopicoKafkaMotor')
-                                         .put(urlmotor, Mensaje.'URLKafkaMotor')
-                                         .put(instanciatramite, Mensaje.'InstanciaTramite')
-                                         .put(instanciastep, Mensaje.'InstanciaStep')
-                                         .put(codigostep, Mensaje.'CodigoStep')
-                                         .put(accion, Mensaje.'Accion'),
-                         format(user_output, "aca tambien ~d~n", [Tramite]),
-                         cargar_variables_tramite_en_espera(Mensaje.'VariablesPedidas', [Paso|Pasos]),
-                         format(user_output, " por aca aca tambien ~d~n", [Tramite]),
-                         (   estado(UserID, _, _, _) ->
-                                 assert_tramite_pendiente(UserID, TramiteIDA, ContextoNuevo, [Paso|Pasos])
-                         ;
-                             tramite_codigo_nombre_descripcion_motor(Tramite, Nombre, _, _),
-                             format(user_output, "aca fue ~d~n", [Tramite]),
-                             ejecutar_tramite(UserID, ContextoNuevo, [Paso|Pasos],
-                                              "Hola, para continuar con el tramite «~w», necesitamos mas información. ~s", Nombre, Texto)
+        ->  catch(procesar_accion_notificacion(UserID, Tramite, TramiteIDA, Contexto,
+                                               Mensaje, Accion, Resultado0),
+                  Error,
+                  (   catch(assert_tramite_en_espera(UserID, Tramite, TramiteIDA, Contexto), _, true),
+                      throw(Error)
+                  )),
+            Resultado = Resultado0
+        ;   Resultado = sin_tramite
+        )
+    ;   Resultado = accion_desconocida(Accion)
+    ).
 
-                             % assert_estado(UserID, ejecutar_tramite,Contexto.put(topic,Mensaje.'TopicoKafka'), [Paso|Pasos]),
-                             % generar_pregunta_chatgpt(Tramite, Paso, Pregunta),
-                             % format(string(Texto),
-                             % 	"Hola, para continuar con el tramite «~w», necesitamos mas información. ~s", [Tramite, Pregunta])
-                         ),
-                         Artifacto = null
-                ;
-                     (  Mensaje.'Accion' == 2
-                     ->
-                            format(string(Texto),
-                                   "Hola, para completar el tramite «~w», necesitamos que te dirijas al siguiente link  ~s", [Tramite, Mensaje.'Link']),
-                            Artifacto = null
-                     ;
-                        (    Mensaje.'Accion' == 4
-                        ->
-                                 Excepcion = Mensaje.'Excepcion',
-                                 (
-                                     Excepcion \= "" ->
-                                         format(string(Texto), "⚠ Ocurrió un error en el trámite: ~s", [Excepcion]),
-                                         Artifacto = null
-                                 ;
-                                     Respuestas = Mensaje.'Variables',
-                                     format(user_output, "con esta respuesta ~w~n", [Respuestas]),
-                                     maplist(mensajecontenido, Respuestas, Strings),
-                                     atomics_to_string(Strings, Texto),
-                                     (   include(variable_con_contenido, Respuestas, Validas),
-                                         Validas \= []
-                                     ->  maplist(variable_a_part, Validas, Partes),
-                                         Artifacto = _{name:"Resultado del trámite", parts:Partes}
-                                     ;   Artifacto = null
-                                     )
-                                 )
+procesar_accion_notificacion(UserID, Tramite, TramiteIDA, Contexto, Mensaje, 1, Resultado) :-
+    !,
+    contexto_notificacion(TramiteIDA, Mensaje, Contexto, ContextoNuevo),
+    campo_crudo(Mensaje, 'VariablesPedidas', [], VariablesPedidas),
+    cargar_variables_tramite_en_espera(VariablesPedidas, Pasos),
+    (   estado(UserID, _, _, _)
+    ->  guardar_pendiente(UserID, ContextoNuevo, Pasos),
+        Resultado = en_pausa(ContextoNuevo)
+    ;   tramite_codigo_nombre_descripcion_motor(Tramite, Nombre, _, _),
+        ejecutar_tramite(UserID, ContextoNuevo, Pasos,
+                         "Hola, para continuar con el tramite «~w», necesitamos mas información. ~s",
+                         Nombre, Texto),
+        Resultado = enviar(ContextoNuevo, Texto, "completed", null)
+    ).
+procesar_accion_notificacion(_UserID, Tramite, _TramiteIDA, Contexto, Mensaje, 2, Resultado) :-
+    !,
+    campo_texto(Mensaje, link, Link),
+    format(string(Texto),
+           "Hola, para completar el tramite «~w», necesitamos que te dirijas al siguiente link  ~s",
+           [Tramite, Link]),
+    Resultado = enviar(Contexto, Texto, "completed", null).
+procesar_accion_notificacion(_UserID, _Tramite, _TramiteIDA, Contexto, Mensaje, 4, Resultado) :-
+    !,
+    resultado_motor(Mensaje, Texto, Artifacto),
+    Resultado = enviar(Contexto, Texto, "completed", Artifacto).
+procesar_accion_notificacion(_UserID, _Tramite, _TramiteIDA, _Contexto, _Mensaje, Accion,
+                             accion_desconocida(Accion)).
 
-                             %		      format(string(Texto),
-                             %			     "Hola, el tramite «~w», ha sido completado", [Tramite])
-                        )  )
-                ),
-                enviar_resultado(UserID, Contexto, Texto, "completed", Artifacto),
-                reply_json_dict(_{ status: "ok" }, [encoding(utf8)])
-        ;   reply_json_dict(_{ status: "error", message: "Trámite no encontrado" }, [encoding(utf8)])
+contexto_notificacion(TramiteIDA, Mensaje, Contexto, ContextoNuevo) :-
+    campo_crudo(Mensaje, 'TopicoKafkaEE', "", TopicoEE),
+    campo_crudo(Mensaje, 'URLKafkaEE', "", URLEE),
+    campo_crudo(Mensaje, 'TopicoKafkaMotor', "", TopicoMotor),
+    campo_crudo(Mensaje, 'URLKafkaMotor', "", URLMotor),
+    campo_crudo(Mensaje, 'InstanciaTramite', -1, Instancia),
+    campo_crudo(Mensaje, 'InstanciaStep', -1, InstanciaStep),
+    campo_crudo(Mensaje, 'CodigoStep', -1, CodigoStep),
+    campo_crudo(Mensaje, accion, -1, Accion),
+    ContextoNuevo = Contexto.put(topic, TopicoEE)
+                            .put(tramiteid, TramiteIDA)
+                            .put(url, URLEE)
+                            .put(topicomotor, TopicoMotor)
+                            .put(urlmotor, URLMotor)
+                            .put(instanciatramite, Instancia)
+                            .put(instanciastep, InstanciaStep)
+                            .put(codigostep, CodigoStep)
+                            .put(accion, Accion).
+
+resultado_motor(Mensaje, Texto, Artifacto) :-
+    (   campo_texto(Mensaje, excepcion, Excepcion),
+        Excepcion \== ""
+    ->  format(string(Texto), "⚠ Ocurrió un error en el trámite: ~s", [Excepcion]),
+        Artifacto = null
+    ;   campo_crudo(Mensaje, variables, [], Respuestas0),
+        (   is_list(Respuestas0)
+        ->  include(is_dict, Respuestas0, Respuestas),
+            maplist(mensajecontenido, Respuestas, Strings),
+            atomics_to_string(Strings, Texto0),
+            (   include(variable_con_contenido, Respuestas, Validas),
+                Validas \= []
+            ->  maplist(variable_a_part, Validas, Partes),
+                Artifacto = _{name:"Resultado del trámite", parts:Partes}
+            ;   Artifacto = null
+            ),
+            (   Texto0 == ""
+            ->  Texto = "El trámite terminó correctamente."
+            ;   Texto = Texto0
+            )
+        ;   Texto = "El trámite terminó, pero la respuesta del motor vino incompleta.",
+            Artifacto = null
         )
     ).
 
+responder_notificacion(ok, _UserID) :-
+    reply_json_dict(_{ status: "ok" }, [encoding(utf8)]).
+responder_notificacion(incompleta, _UserID) :-
+    reply_bad_request("Notificación sin user_id o tramite_id").
+responder_notificacion(accion_invalida, _UserID) :-
+    reply_bad_request("Notificación sin Acción válida").
+responder_notificacion(accion_desconocida(Accion), _UserID) :-
+    format(user_output, "Aviso: acción de notificación no soportada: ~w~n", [Accion]),
+    reply_json_dict(_{ status: "ok", message: "Acción no soportada" }, [encoding(utf8)]).
+responder_notificacion(sin_tramite, _UserID) :-
+    reply_json_dict(_{ status: "error", message: "Trámite no encontrado" }, [encoding(utf8)]).
+responder_notificacion(error(Mensaje), _UserID) :-
+    reply_internal_error(Mensaje).
+responder_notificacion(en_pausa(Contexto), UserID) :-
+    enviar_resultado(UserID, Contexto,
+                     "Trámite en pausa. Escribí «continuar» para retomarlo.",
+                     "input-required", null),
+    reply_json_dict(_{ status: "ok" }, [encoding(utf8)]).
+responder_notificacion(enviar(Contexto, Texto, Estado, Artifacto), UserID) :-
+    enviar_resultado(UserID, Contexto, Texto, Estado, Artifacto),
+    reply_json_dict(_{ status: "ok" }, [encoding(utf8)]).
+
 mensajecontenido(M, S) :-
-    format(string(S), "~w descargar de  ~w ~n", [M.'Mensaje', M.'Contenido']).
+    campo_texto(M, 'Mensaje', Mensaje),
+    campo_texto(M, 'Contenido', Contenido),
+    format(string(S), "~w descargar de  ~w ~n", [Mensaje, Contenido]).
 
 variable_con_contenido(M) :-
-    C = M.'Contenido',
-    \+ ( C == "" ; C == '' ; C == null ; C == [] ).
+    is_dict(M),
+    campo_texto(M, 'Contenido', C),
+    C \== "".
 
 variable_a_part(M, P) :-
-    C = M.'Contenido',
-    N = M.'Nombre',
-    (   N == "" ; N == '' -> Nombre = "resultado" ; Nombre = N   ),
+    campo_texto(M, 'Contenido', C),
+    C \== "",
+    campo_texto(M, 'Nombre', N),
+    (   N == "" -> Nombre = "resultado" ; Nombre = N   ),
     mimetype_por_extension(C, Mime),
     P = _{kind:"file", name:Nombre, file:_{uri:C, mimeType:Mime}}.
 
@@ -347,30 +595,25 @@ enviar_resultado_a2a(Contexto, Texto, Estado, Artifact) :-
 
 
 handle_chat(Request) :-
-    http_read_json_dict(Request, In),
-    UserID = In.message.user_id,
-    Text = In.message.text,
-    string_lower(Text, TextLower),
-
-    %%%%%%% log %%%%%%%%
-    format(user_output, "pregunta ~s~n", [TextLower]),
-    %%%%%%% log %%%%%%%%
-
-    (   catch(dialogo(UserID, TextLower, Respuesta0), Error,
-              (   format(user_output, "❌ Error en /chat para ~w: ~w~n", [UserID, Error]),
-                  Respuesta0 = "Lo siento, hubo un problema interno. ¿Podés repetir tu mensaje?"
-              ))
-    ->  Respuesta = Respuesta0
-    ;   Respuesta = "Lo siento, no pude procesar tu mensaje. ¿Podés repetirlo?"
-    ),
-    format(string(RS), "~w", [Respuesta]),
-
-    %%%%%%% log %%%%%%%%
-    format(user_output, "responde ~s~n", [RS]),
-    %%%%%%% log %%%%%%%%
-
-    set_stream(user_output, encoding(utf8)),
-    reply_json_dict(_{ respuesta:RS }, [encoding(utf8)]).
+    (   validar_mensaje(Request, UserID, Text)
+    ->  string_lower(Text, TextLower),
+        format(user_output, "pregunta ~s~n", [TextLower]),
+        catch(
+            (   dialogo(UserID, TextLower, Respuesta0)
+            ->  Respuesta = Respuesta0
+            ;   Respuesta = "Lo siento, no pude procesar tu mensaje. ¿Podés repetirlo?"
+            ),
+            Error,
+            (   reportar_error("/chat", Error),
+                Respuesta = "Lo siento, hubo un problema interno. ¿Podés repetir tu mensaje?"
+            )
+        ),
+        format(string(RS), "~w", [Respuesta]),
+        format(user_output, "responde ~s~n", [RS]),
+        set_stream(user_output, encoding(utf8)),
+        reply_json_dict(_{ respuesta:RS }, [encoding(utf8)])
+    ;   reply_bad_request("Mensaje inválido: se esperaba {message:{user_id,text}}")
+    ).
 
 
 % --- Endpoint A2A: el bridge A2A llama acá con {message:{user_id,text}, task_id, context_id} ---
@@ -380,44 +623,51 @@ handle_chat(Request) :-
 % (handle_notificacion/handle_identificacion) vayan al bridge A2A.
 
 handle_chat_a2a(Request) :-
-    http_read_json_dict(Request, In),
-    UserID = In.message.user_id,
-    Text = In.message.text,
-    string_lower(Text, TextLower),
-    (   In.get(task_id) =@= null -> TaskID = "" ; TaskID = In.get(task_id)   ),
-    %%%%%%% log %%%%%%%%
-    format(user_output, "[A2A] pregunta ~s task=~w~n", [TextLower, TaskID]),
-    %%%%%%% log %%%%%%%%
-    (   estado(UserID, Fase, CtxPrev, _) ->
-            (   CtxPrev.get(canal) == a2a -> Ctx0 = CtxPrev
-            ;   Ctx0 = CtxPrev.put(canal, a2a).put(task_id_a2a, TaskID)
-            )
-    ;   Ctx0 = _{historia:[], canal:a2a, task_id_a2a:TaskID}
-    ),
-    (   estado(UserID, _, _, _) -> retract_estado(UserID, _, _, Pasos),
-                                   assert_estado(UserID, Fase, Ctx0, Pasos)
-    ;   assert_estado(UserID, buscar_tramite, Ctx0, [])
-    ),
-    (   catch(dialogo(UserID, TextLower, Respuesta0), Error,
-              (   format(user_output, "❌ Error en /chat_a2a para ~w: ~w~n", [UserID, Error]),
-                  Respuesta0 = "Error interno en el diálogo"
-              ))
-    ->  Respuesta = Respuesta0
-    ;   Respuesta = "No pude procesar tu mensaje."
-    ),
-    %%%%%%% log %%%%%%%%
-    format(user_output, "respuesta =~w~n", [Respuesta]),
-    %%%%%%% log %%%%%%%%
+    (   validar_mensaje_a2a(Request, UserID, Text, TaskID)
+    ->  string_lower(Text, TextLower),
+        format(user_output, "[A2A] pregunta ~s task=~w~n", [TextLower, TaskID]),
+        CtxInicial = _{historia:[], canal:a2a, task_id_a2a:TaskID},
+        catch(con_usuario(UserID, turno_a2a(UserID, TextLower, TaskID, Respuesta0, Ctx0)),
+              Error,
+              (   reportar_error("/chat_a2a", Error),
+                  Respuesta0 = "Error interno en el diálogo",
+                  Ctx0 = CtxInicial
+              )),
+        (   var(Respuesta0)
+        ->  Respuesta = "No pude procesar tu mensaje.",
+            Ctx = CtxInicial
+        ;   Respuesta = Respuesta0,
+            (   var(Ctx0) -> Ctx = CtxInicial ; Ctx = Ctx0 )
+        ),
+        format(string(RS), "~w", [Respuesta]),
+        estado_respuesta_a2a(UserID, Respuesta, Ctx, EstadoA2A, Artifact),
+        format(user_output, "[A2A] responde ~s estado=~w~n", [RS, EstadoA2A]),
+        set_stream(user_output, encoding(utf8)),
+        (   Artifact == null ->
+                reply_json_dict(_{ respuesta:RS, estado:EstadoA2A }, [encoding(utf8)])
+        ;   reply_json_dict(_{ respuesta:RS, estado:EstadoA2A, artifact:Artifact }, [encoding(utf8)])
+        )
+    ;   reply_bad_request("Mensaje inválido: se esperaba {message:{user_id,text}}")
+    ).
 
-    format(string(RS), "~w", [Respuesta]),
-    estado_respuesta_a2a(UserID, Respuesta, Ctx0, EstadoA2A, Artifact),
-    %%%%%%% log %%%%%%%%
-    format(user_output, "[A2A] responde ~s estado=~w~n", [RS, EstadoA2A]),
-    %%%%%%% log %%%%%%%%
-    set_stream(user_output, encoding(utf8)),
-    (   Artifact == null ->
-            reply_json_dict(_{ respuesta:RS, estado:EstadoA2A }, [encoding(utf8)])
-    ;   reply_json_dict(_{ respuesta:RS, estado:EstadoA2A, artifact:Artifact }, [encoding(utf8)])
+%!  turno_a2a(+UserID, +Text, +TaskID, -Respuesta, -Ctx0) is det.
+%
+%   Bajo el mutex del usuario: marca el contexto como A2A y procesa el turno.
+%   El contexto previo se devuelve para mapear el TaskState.
+turno_a2a(UserID, Text, TaskID, Respuesta, Ctx0) :-
+    preparar_contexto_a2a(UserID, TaskID, Ctx0),
+    dialogo_sin_lock(UserID, Text, Respuesta).
+
+preparar_contexto_a2a(UserID, TaskID, Ctx0) :-
+    (   estado(UserID, Fase, CtxPrev, Pasos)
+    ->  (   CtxPrev.get(canal) == a2a
+        ->  Ctx0 = CtxPrev
+        ;   Ctx0 = CtxPrev.put(canal, a2a).put(task_id_a2a, TaskID)
+        ),
+        retract_estado(UserID, Fase, CtxPrev, Pasos),
+        assert_estado(UserID, Fase, Ctx0, Pasos)
+    ;   Ctx0 = _{historia:[], canal:a2a, task_id_a2a:TaskID},
+        assert_estado(UserID, buscar_tramite, Ctx0, [])
     ).
 
 %!  estado_respuesta_a2a(+UserID, +Respuesta, +Ctx0, -Estado, -Artifact) is det.
@@ -484,17 +734,26 @@ chat_loop :-
 % ——————————————————————————————————————
 
 dialogo(UserID, Line, Respuesta) :-
+    con_usuario(UserID, dialogo_sin_lock(UserID, Line, Respuesta)).
+
+%!  dialogo_sin_lock(+UserID, +Line, -Respuesta) is det.
+%
+%   Cuerpo del turno, siempre invocado con el mutex del usuario tomado.
+%   dialogo_test_hook/1 (sin clausulas en produccion) permite a los tests
+%   forzar un interleaving justo despues de leer el estado.
+dialogo_sin_lock(UserID, Line, Respuesta) :-
     estado(UserID, Fase, Contexto, Pasos), !,
+    ignore(dialogo_test_hook(UserID)),
     (   es_despedida(Line)
     ->  finalizar_conversacion(UserID, Respuesta)
-    ;   catch(
+    ;   catch_with_backtrace(
             (   procesar_fase(UserID, Fase, Line, Respuesta0)
             ->  Respuesta = Respuesta0
             ;   restaurar_estado_si_falta(UserID, Fase, Contexto, Pasos),
                 Respuesta = "Lo siento, hubo un problema interno. ¿Podés repetir tu mensaje?"
             ),
             Error,
-            (   format(user_output, "❌ Error en fase ~w para ~w: ~w~n", [Fase, UserID, Error]),
+            (   reportar_error(fase(Fase), Error),
                 restaurar_estado_si_falta(UserID, Fase, Contexto, Pasos),
                 Respuesta = "Lo siento, hubo un problema interno. ¿Podés repetir tu mensaje?"
             )
@@ -505,17 +764,18 @@ dialogo(UserID, Line, Respuesta) :-
 % FALLBACK: Si no hay estado aún
 % ——————————————————————————————————————
 
-dialogo(UserID, Line, Respuesta) :-
-    %        Contexto = _{historia: [system-"Eres un asistente para trámites"]},
+dialogo_sin_lock(UserID, Line, Respuesta) :-
     Contexto = _{historia: []},
     assert_estado(UserID, buscar_tramite, Contexto, []),
-    dialogo(UserID, Line, Respuesta).
+    dialogo_sin_lock(UserID, Line, Respuesta).
 
 % Si una fase falla antes de dejar un estado nuevo, restauramos el de entrada.
-% Asi un error de catalogo (o cualquier excepcion) no pierde el tramite en
-% curso: el usuario puede reintentar el mismo paso.
+% No se restaura si ya hay un estado nuevo o un tramite en espera (ese hecho
+% conserva el contexto y los datos del tramite).
 restaurar_estado_si_falta(UserID, Fase, Contexto, Pasos) :-
     (   estado(UserID, _, _, _)
+    ->  true
+    ;   tramite_en_espera(UserID, _, _, _)
     ->  true
     ;   assert_estado(UserID, Fase, Contexto, Pasos)
     ).
@@ -569,7 +829,7 @@ guardar_pendiente(UserID, Contexto, Pasos) :-
 %
 %   Cierra el tramite en curso sin ejecutarlo y vuelve a la busqueda.
 volver_a_buscar(UserID, Historia, Respuesta) :-
-    append(Historia, [assistant-Respuesta], HistFinal),
+    historial_agregar(Historia, assistant-Respuesta, HistFinal),
     assert_estado(UserID, buscar_tramite, _{historia:HistFinal}, []).
 
 
@@ -584,7 +844,8 @@ volver_a_buscar(UserID, Historia, Respuesta) :-
 
 procesar_fase(UserID, buscar_tramite, Line, Respuesta) :-
     retract_estado(UserID, buscar_tramite, Contexto, _),
-    append(Contexto.historia, [user-Line], Hist1),
+    historia_de_contexto(Contexto, Historia0),
+    historial_agregar(Historia0, user-Line, Hist1),
     modo_nlu(Modo),
     (   Modo == llm
     ->  buscar_tramite_con_llm(UserID, Hist1, Respuesta)
@@ -729,7 +990,7 @@ confirmar_tramite_candidato(UserID, Candidato, Hist1, Respuesta) :-
     Codigo = Candidato.codigo,
     (   catch(tramite_codigo_nombre_descripcion_motor(Codigo, Nombre, _, _), _, fail)
     ->  format(string(Respuesta), "Encontré este trámite: «~w». ¿Querés iniciarlo?", [Nombre]),
-        append(Hist1, [assistant-Respuesta], HistFinal),
+        historial_agregar(Hist1, assistant-Respuesta, HistFinal),
         assert_estado(UserID, confirmar_tramite, _{tramite:Codigo, historia:HistFinal}, [])
     ;   responder_busqueda(UserID, Hist1, [],
             "No encontré ese trámite en el catálogo. ¿Me decís el nombre completo?", Respuesta)
@@ -747,7 +1008,7 @@ retomar_pendiente_candidato(UserID, Candidato, Hist1, Respuesta) :-
     ->  retract_tramite_pendiente(UserID, TramiteID, Contexto, Pasos),
         catch(tramite_codigo_nombre_descripcion_motor(Contexto.tramite, Nombre, _, _), _, fail),
         format(string(Respuesta), "Trámite pendiente: «~w». ¿Querés retomarlo?", [Nombre]),
-        append(Hist1, [assistant-Respuesta], HistFinal),
+        historial_agregar(Hist1, assistant-Respuesta, HistFinal),
         put_dict(historia, Contexto, HistFinal, ContextoNuevo),
         assert_estado(UserID, confirmar_continuar_tramite, ContextoNuevo, Pasos)
     ;   responder_busqueda(UserID, Hist1, [],
@@ -766,7 +1027,7 @@ retomar_pendientes(UserID, Hist1, Respuesta) :-
     ).
 
 responder_busqueda(UserID, Hist1, Candidatos, Respuesta) :-
-    append(Hist1, [assistant-Respuesta], HistFinal),
+    historial_agregar(Hist1, assistant-Respuesta, HistFinal),
     put_dict(candidatos, _{historia:HistFinal}, Candidatos, Contexto),
     assert_estado(UserID, buscar_tramite, Contexto, []).
 
@@ -839,7 +1100,8 @@ entidad_candidato(Candidato, Entidad) :-
 
 procesar_fase(UserID, confirmar_tramite, Line, Respuesta) :-
     retract_estado(UserID, confirmar_tramite, Contexto, _),
-    append(Contexto.historia, [user-Line], Hist1),
+    historia_de_contexto(Contexto, Historia0),
+    historial_agregar(Historia0, user-Line, Hist1),
     resolver_confirmacion(Line, Hist1, D),
     decision_intent(D, Intent),
     (   Intent == "confirmar_si"
@@ -852,7 +1114,7 @@ procesar_fase(UserID, confirmar_tramite, Line, Respuesta) :-
                   % automatizado: mostrar la descripción y preguntar si se ejecuta
                   format(string(Respuesta),
                          "Perfecto, ésta es la información para el trámite «~w»: ~n ~w ~n Instrucciones: ~w ~n ¿Querés que lo ejecute ahora?", [Nombre, Descripcion, DictMotor.'Descripcion']),
-                  append(Hist1, [assistant-Respuesta], HistFinal),
+                  historial_agregar(Hist1, assistant-Respuesta, HistFinal),
                   assert_estado(UserID, elegir_modo_tramite, _{tramite:T, historia:HistFinal}, [])
           ;
               % no es automatizado, dar informacion y seguir con el dialog %%%% Dar Información del Tramite %%%%
@@ -880,7 +1142,8 @@ procesar_fase(UserID, confirmar_tramite, Line, Respuesta) :-
 
 procesar_fase(UserID, elegir_modo_tramite, Line, Respuesta) :-
     retract_estado(UserID, elegir_modo_tramite, Contexto, _),
-    append(Contexto.historia, [user-Line], Hist1),
+    historia_de_contexto(Contexto, Historia0),
+    historial_agregar(Historia0, user-Line, Hist1),
     resolver_confirmacion(Line, Hist1, D),
     decision_intent(D, Intent),
     (   Intent == "confirmar_si"
@@ -906,7 +1169,8 @@ procesar_fase(UserID, elegir_modo_tramite, Line, Respuesta) :-
 
 procesar_fase(UserID, confirmar_continuar_tramite, Line, Respuesta) :-
     retract_estado(UserID, confirmar_continuar_tramite, Contexto, P),
-    append(Contexto.historia, [user-Line], Hist1),
+    historia_de_contexto(Contexto, Historia0),
+    historial_agregar(Historia0, user-Line, Hist1),
     resolver_confirmacion(Line, Hist1, D),
     decision_intent(D, Intent),
     (   Intent == "confirmar_si"
@@ -942,7 +1206,8 @@ procesar_fase(UserID, confirmar_continuar_tramite, Line, Respuesta) :-
 
 procesar_fase(UserID, ejecutar_tramite, Line, Respuesta) :-
     retract_estado(UserID, ejecutar_tramite, Contexto, Pasos),
-    append(Contexto.historia, [user-Line], Hist1),
+    historia_de_contexto(Contexto, Historia0),
+    historial_agregar(Historia0, user-Line, Hist1),
     (   Pasos = [Paso|Restantes]
     ->  ejecutar_paso_tramite(UserID, Contexto, Paso, Restantes, Line, Hist1, Respuesta)
     ;   Respuesta = "El trámite ya está en proceso. ¿En qué más te puedo ayudar?"
@@ -1037,7 +1302,7 @@ procesar_busqueda(UserID, Hist1, D, Accion, Respuesta) :-
             normalizar_codigo_tramite(TramiteNuevoVal, TramiteCod),
             catch(tramite_codigo_nombre_descripcion_motor(TramiteCod, TramiteA, _, _), _, fail)
         ->  format(string(Respuesta), "Encontré este trámite: «~w». ¿Querés iniciarlo?", [TramiteA]),
-            append(Hist1, [assistant-Respuesta], HistFinal),
+            historial_agregar(Hist1, assistant-Respuesta, HistFinal),
             assert_estado(UserID, confirmar_tramite, _{tramite:TramiteCod, historia:HistFinal}, [])
         ;   assert_estado(UserID, buscar_tramite, _{historia:Hist1}, []),
             Respuesta = "No pude identificar ese trámite. ¿Me decís el nombre completo?"
@@ -1046,7 +1311,7 @@ procesar_busqueda(UserID, Hist1, D, Accion, Respuesta) :-
     ->  Respuesta = RespuestaBase,
         assert_estado(UserID, buscar_tramite, _{historia:[assistant-Respuesta]}, [])
     ;   Respuesta = RespuestaBase,
-        append(Hist1, [assistant-Respuesta], HistFinal),
+        historial_agregar(Hist1, assistant-Respuesta, HistFinal),
         assert_estado(UserID, buscar_tramite, _{historia:HistFinal}, [])
     ).
 
@@ -1223,14 +1488,26 @@ tramite_completado(UserID, Contexto, Respuesta) :-
     Asincronico = DictMotor.asincronico,
     TramiteID = Contexto.tramiteid,
     (   usuario_identificado(UserID, Token, _) -> true ; Token = ""   ),
-    ( Asincronico == true
-    ->
-          Respuesta = "Tu trámite se está procesando,  te avisaremos cuando esté listo.\n\n¿En qué otro trámite te puedo ayudar?"
-    ;
-      Respuesta = "Tramite en proceso\n"
-    ),
-    format(user_output, "antes de exportar ~w~n", [UserID]),
-    exportar_tramite(UserID, T, TramiteID, Token, Contexto),
+    (   catch(exportar_tramite(UserID, T, TramiteID, Token, Contexto), Error,
+              (   reportar_error(exportacion(TramiteID), Error),
+                  fail
+              ))
+    ->  (   Asincronico == true
+        ->  Respuesta = "Tu trámite se está procesando,  te avisaremos cuando esté listo.\n\n¿En qué otro trámite te puedo ayudar?"
+        ;   Respuesta = "Tramite en proceso\n"
+        ),
+        recordar_en_espera(UserID, Tramite, TramiteID, Contexto)
+    ;   ContextoError = Contexto.put(export_fallido, true),
+        recordar_en_espera(UserID, Tramite, TramiteID, ContextoError),
+        Respuesta = "No pudimos enviar el trámite al motor. Tus datos quedaron guardados; intentá de nuevo en unos minutos."
+    ).
+
+%!  recordar_en_espera(+UserID, +Tramite, +TramiteID, +Contexto) is det.
+%
+%   Deja un unico tramite en espera por TramiteID; el reintento de un mismo
+%   callback no acumula hechos duplicados.
+recordar_en_espera(UserID, Tramite, TramiteID, Contexto) :-
+    catch(retractall_tramite_en_espera(UserID, _, TramiteID, _), _, true),
     assert_tramite_en_espera(UserID, Tramite, TramiteID, Contexto).
 
 %!  exportar_tramite(+UserID, +Tramite, +TramiteID, +Token, +Contexto) is det.
@@ -1330,9 +1607,47 @@ resolver_intencion_llm(Historia, Pendientes, Tramites, Decision) :-
                      respuesta:"Lo siento, no pude entender tu respuesta. ¿Podrías aclarar qué trámite te interesa?"}
     ).
 
+%!  historial_max(-N) is det.
+%
+%   CHITA_HIST_MAX acota el historial persistido (default 20 mensajes).  Un
+%   valor invalido o menor que 2 cae al default.
+historial_max(N) :-
+    (   getenv('CHITA_HIST_MAX', Valor),
+        Valor \== '',
+        catch(a_entero(Valor, N0), _, fail),
+        N0 >= 2
+    ->  N = N0
+    ;   N = 20
+    ).
+
+%!  historial_agregar(+Historia, +Mensaje, -HistoriaNueva) is det.
+%
+%   Agrega al final y descarta los mensajes mas viejos.  Se aplica en cada
+%   escritura para que el estado persistido no crezca sin limite.
+historial_agregar(Historia0, Mensaje, Historia) :-
+    (   is_list(Historia0) -> true ; Historia0 = [] ),
+    append(Historia0, [Mensaje], Larga),
+    historial_max(N),
+    length(Larga, Largo),
+    (   Largo > N
+    ->  Descartar is Largo - N,
+        length(Prefijo, Descartar),
+        append(Prefijo, Historia, Larga)
+    ;   Historia = Larga
+    ).
+
+%!  historia_de_contexto(+Contexto, -Historia) is det.
+historia_de_contexto(Contexto, Historia) :-
+    (   catch(get_dict(historia, Contexto, H0), _, fail),
+        is_list(H0)
+    ->  Historia = H0
+    ;   Historia = []
+    ).
+
 %!  historial_para_llm(+Historia, +N, -Reciente) is det.
 %
-%   Recorta el historial a los ultimos N mensajes para no inflar el prompt.
+%   Segunda defensa: aunque el historial persistido ya viene acotado por
+%   historial_agregar/3, recorta a los ultimos N mensajes antes del prompt.
 historial_para_llm(Historia, N, Reciente) :-
     length(Historia, Largo),
     (   Largo =< N
