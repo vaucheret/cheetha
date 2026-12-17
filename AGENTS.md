@@ -256,6 +256,47 @@ Los trámites de GPS cuyo `codigoRIL` no matchea nada de RIL se ignoran con un "
 
 SQLite vía `library(persistency)`, archivo: `chatbot.db`. Hechos: `estado/4`, `tramite_pendiente/4`, `tramite_en_espera/4`, `dato_tramite/5`, `usuario_identificado/3`.
 
+## Tests (offline)
+
+Suite PLUnit que corre sin red ni servicios levantados y no toca `chatbot.db`, `pregunta_cache.pl` ni `logs/`:
+
+```bash
+./chita.sh test               # toda la suite
+./chita.sh test golden        # solo una unidad
+./chita.sh doctor             # verifica binarios y library(plunit)
+```
+
+También directo: `swipl -q -f none test/run_tests.pl [unidad]`.
+
+| Unidad | Qué cubre |
+|---|---|
+| `gramatica` | números, fechas, booleanos, opciones, actos DCG |
+| `nlu` | actos de diálogo, matching, alias/fuzzy, shortlist, modos |
+| `fsm` | flujo completo, pausa/continuación, cancelación, despedida, mapeo A2A |
+| `cache` | archivo corrupto, versionado, escritura atómica |
+| `harness` | smoke del aislamiento (DB, caché, catálogo, LLM, Kafka) |
+| `llm` | `llm_json/3`, esquemas, reintentos, circuit breaker, request |
+| `concurrencia` | mutex por usuario, historial acotado, export tolerante, validadores HTTP |
+| `observabilidad` | contadores, `[METRICA]`, `con_tiempo/2`, instrumentación |
+| `golden` | 7 conversaciones curadas y anonimizadas, en `rules` y `hybrid` |
+
+Layout de `test/`:
+
+- `run_tests.pl`: autodescubre `test/*_test.pl` y corre una unidad o todas.
+- `test_support.pl`: harness (`setup_harness/0` / `teardown_harness/0`), driver `turno/2,3` y `turno_crudo/2,3`, mocks y hooks.
+- `fixtures.pl`: catálogo mínimo en memoria (`101` licencia, `102` turno médico, `103`/`104` libre deuda Escobar/Pilar, `105` certificado de nacimiento) y flujos.
+- `<unidad>_test.pl`: tests PLUnit; todos se cargan en el módulo `user`, así que los helpers locales van prefijados para no colisionar.
+
+Aislamiento y seams:
+
+- `setup_harness/0` guarda y restaura env vars, crea un directorio temporal por test y apunta `CHITA_DB`/`CHITA_CACHE_FILE` ahí, reemplaza el catálogo por fixtures, cambia el proveedor a `mock`, reinicia circuit breaker y observabilidad, y limpia colas. Fuerza `CHITA_NLU_MODE=rules` y `CHITA_PREGUNTAS_LLM=0`; un test `hybrid` debe hacer `setenv('CHITA_NLU_MODE', 'hybrid')` después del setup.
+- LLM: cola FIFO con `mock_llm_encolar/1` (`texto/1`, `json/1`, `choices/1`, `http/2`, `timeout`, `error/1`) a través de `chatbot:llm_transporte_hook/4`; `mock_llm_llamadas/1` verifica llamadas (en `rules` y flujos deterministas de `hybrid` debe ser `[]`).
+- Exportación: `chatbot:exportar_tramite_hook/5` captura la exportación sin Kafka (`exportaciones/1`, `exportacion_fallida/0`).
+- Concurrencia: `chatbot:dialogo_test_hook/1` ejecuta un goal encolado dentro del mutex del usuario.
+- Golden: assertions por fase/estado/substring (nunca texto exacto del LLM, salvo la despedida canónica); candidatos elegidos por nombre, no por orden; un test por modo. Los casos salen de `logs/prolog.log` pero reescritos y anonimizados, sin PII ni replay.
+
+Detalle del harness, formularios de mock, cómo agregar fixtures/tests, convenciones golden y debug: ver `test/README.md`.
+
 ## Advertencias
 
 - No hay archivos de gestor de paquetes (no `requirements.txt`, no `package.json`). Instalar dependencias Python manualmente.
@@ -264,7 +305,7 @@ SQLite vía `library(persistency)`, archivo: `chatbot.db`. Hechos: `estado/4`, `
 - `.env` está en `.gitignore`; nunca commitear secretos.
 - `estado_usuarios.pl` está gitignorado (archivo de estado en runtime).
 - Git remote: `https://github.com/vaucheret/cheetha.git`
-- Tests PLUnit offline en `test/` (`./chita.sh test [unidad]`): `nlu`, `fsm`, `gramatica`, `cache`, `harness`, `concurrencia`, `llm`, `observabilidad`. Usan DB/caché temporales y no tocan `chatbot.db`, `pregunta_cache.pl` ni `logs/`. Los scripts `testurl.pl`/`test_url_asincronico.pl` siguen siendo pruebas manuales contra servicios levantados.
+- Tests PLUnit offline en `test/` (`./chita.sh test [unidad]`): `gramatica`, `nlu`, `fsm`, `cache`, `harness`, `llm`, `concurrencia`, `observabilidad`, `golden`. Usan DB/caché temporales y no tocan `chatbot.db`, `pregunta_cache.pl` ni `logs/`. Ver `test/README.md`. Los scripts `testurl.pl`/`test_url_asincronico.pl` siguen siendo pruebas manuales contra servicios levantados.
 - Normalización de números de WhatsApp en `flask_cloud_api_proxy.py:105-116` — maneja prefijo argentino `549`.
 - Respuestas por voz (TTS) **desactivadas**: se quitó `text_to_speech_and_send` de ambos proxies. El modelo `gpt-4o-mini-tts` vence el 2027-01-06 y su reemplazo (`gpt-realtime-2.1-mini`, WebSocket) implica cambiar de API, no solo el nombre del modelo. Para reactivar la voz hay que implementar el flujo Realtime en un módulo aparte (opciones y costos relevados en la sesión de migración). La transcripción de audios entrantes sí sigue activa con `gpt-transcribe` (vence el 2027-02-26; su sucesor es `gpt-live-transcribe`, solo streaming).
 - **Adjuntos de trámites (`flask_cloud_api_proxy_a2a.py`).** Al completarse un trámite el motor manda URLs de certificados (`.../chita/PDFs/<hash>.pdf`, `.../chitaV2/Varios/QRs/<hash>.svg`). El proxy A2A los toma de `task.artifacts` —la misma fuente que `/web`— los descarga, los sube con la **Media Upload API** y los manda por `media_id`. No se construye ninguna URL pública: `request.host_url` en el push del bridge es `http://localhost:8071`, y Meta no puede descargar de ahí (el envío devolvía 202 pero el documento nunca llegaba). Dedup por `delivered_arts` en la sesión, ya que el bridge acumula artifacts en el mismo task. Los `.svg` se rasterizan a PNG porque WhatsApp sólo acepta `.jpeg/.png/.webp` como imagen y `.pdf/.doc(x)/.xls(x)/.ppt(x)/.txt` como documento.
